@@ -17,7 +17,21 @@ from pipeline.registry.coherence import (
 )
 from pipeline.agent.syntax_utils import check_source, load_headers
 from pipeline.agent.tools._shared import _replace_across_files, _require
+from pipeline.c_source import removed_content
 from pipeline.paths import DECLS_HEADER_FILENAME, TYPES_HEADER_FILENAME
+
+
+def _rejection(before: str, after: str) -> str:
+    """Error message if an edit drops something that exists in the binary."""
+    removed = removed_content(before, after)
+    if not removed:
+        return ""
+    return (
+        "Rejected, nothing was changed: the edit removes "
+        + ", ".join(removed)
+        + ". Keep every string literal and call exactly as in the binary; "
+        "use rename_symbol to rename a function."
+    )
 
 
 def build_edit_tools(
@@ -88,6 +102,8 @@ def build_edit_tools(
     def edit_function(address: str = "", old_str: str = "", new_str: str = "") -> str:
         """Exact string replace in one function file (must be unique).
 
+        Edits that drop or alter a string literal or a call are rejected.
+
         Args:
             address: target function address.
             old_str: text to replace.
@@ -113,14 +129,17 @@ def build_edit_tools(
                 return f"0x{node.addr} ({node.name}): locked by another agent — skip."
             text = graph.read_source(node)
             count = text.count(old_str)
-            if count != 1 and not already_owned:
+            new_text = text.replace(old_str, new_str)
+            rejected = _rejection(text, new_text) if count == 1 else ""
+            if (count != 1 or rejected) and not already_owned:
                 # Nothing was changed, so do not keep other agents out.
                 session.release_edit(node.addr)
             if count == 0:
                 return "old_str not found; use read_function or get_call_sites to confirm text."
             if count > 1:
                 return f"old_str occurs {count} times; add more context."
-            new_text = text.replace(old_str, new_str)
+            if rejected:
+                return rejected
             node.path.write_text(new_text, encoding="utf-8")
             # Mirror the edit to the reconstruction artifact so named.c stays
             # consistent with codeql/src. Without this, human-readable named.c
@@ -149,6 +168,8 @@ def build_edit_tools(
     @beta_tool
     def rewrite_function(address: str = "", new_code: str = "") -> str:
         """Rewrite a whole function (semantically equivalent; prefer edit_function).
+
+        Rewrites that drop or alter a string literal or a call are rejected.
 
         Args:
             address: target function address.
@@ -182,9 +203,14 @@ def build_edit_tools(
         with graph.source_lock:
             if err := session.stale_names(new_code):
                 return err
+            already_owned = session.owns_edit(node.addr)
             if not session.acquire_edit(node.addr):
                 return f"0x{node.addr} ({node.name}): locked by another agent — skip."
             old = graph.read_source(node)
+            if rejected := _rejection(old, body):
+                if not already_owned:
+                    session.release_edit(node.addr)
+                return rejected
             node.path.write_text(body, encoding="utf-8")
             # Mirror the rewrite to the reconstruction artifact. rewrite_function
             # replaces the whole file content, so named.c gets the same new body

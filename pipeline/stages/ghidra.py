@@ -19,6 +19,7 @@ from rich.console import Console
 from config import ghidra_settings, load_config
 from pipeline.addresses import normalize_address
 from pipeline.console import make_progress, print_item, print_step
+from pipeline.elf import read_only_segments
 
 
 @dataclass
@@ -159,6 +160,38 @@ def dedup_overlap_entries(
     return kept, report
 
 
+_LABEL_ARGUMENT_RE = re.compile(
+    r"(?P<before>(?:\w\(|,)\s*)&DAT_(?P<address>[0-9a-f]{8,16})(?=\s*[,)])"
+)
+# One control character alone is more likely a number than text.
+_TEXT_RE = re.compile(rb"(?![\t\r\n]\0)([\x20-\x7e\t\r\n]+)\0")
+
+
+def restore_short_strings(code: str, read_only: list[tuple[int, bytes]]) -> str:
+    """Write ``f(&DAT_0000ba49)`` as ``f("0")`` when that address holds text.
+
+    Ghidra leaves strings too short for its string search as data labels. Only
+    read-only data is used: the initial content of a writable buffer is not its
+    value at run time.
+    """
+    def literal(match: re.Match[str]) -> str:
+        address = int(match["address"], 16)
+        for start, content in read_only:
+            if start <= address < start + len(content):
+                if text := _TEXT_RE.match(content, address - start):
+                    return match["before"] + json.dumps(text[1].decode("ascii"))
+        return match[0]
+
+    return _LABEL_ARGUMENT_RE.sub(literal, code)
+
+
+async def _address_shift(session, binary: str) -> int:
+    """Distance between the addresses in the ELF file and those Ghidra uses."""
+    metadata = await _call(session, "list_project_binary_metadata", binary_name=binary)
+    original = metadata.get("ELF Original Image Base")
+    return int(metadata["Minimum Address"], 16) - int(original, 16) if original else 0
+
+
 def _normalize_code(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"\n{2,}", "\n", text)
@@ -232,7 +265,12 @@ async def _list_functions(session, binary: str) -> list[dict]:
 
 
 async def _decompile_all(
-    session, binary: str, functions: list[dict], output_dir: Path, console: Console
+    session,
+    binary: str,
+    functions: list[dict],
+    read_only: list[tuple[int, bytes]],
+    output_dir: Path,
+    console: Console,
 ) -> tuple[int, list[tuple[str, str]]]:
     """Decompile every function and write it as <addr>.json.
 
@@ -256,7 +294,7 @@ async def _decompile_all(
                     binary_name=binary,
                     name_or_address=ghidra_addr,
                 )
-                code = _normalize_code(data.get("code") or "")
+                code = restore_short_strings(_normalize_code(data.get("code") or ""), read_only)
                 if code:
                     pcode = str(data.get("pcode") or "")
                     ctx = FunctionContext(address=addr, ghidra_name=func["name"], code=code, pcode=pcode)
@@ -328,7 +366,10 @@ async def fetch(
             functions = await _list_functions(session, binary)
             print_item(console, "functions", len(functions))
 
-            ok, failed = await _decompile_all(session, binary, functions, output_dir, console)
+            read_only = read_only_segments(binary_path, await _address_shift(session, binary))
+            ok, failed = await _decompile_all(
+                session, binary, functions, read_only, output_dir, console
+            )
 
     contexts = load_raw_package(output_dir)
     filtered, dedup_report = dedup_overlap_entries(contexts)

@@ -240,6 +240,21 @@ class RenameExclusionTests(SourceTestCase):
         self.assertIn("int FUN_00001000(int v60)", text)
         self.assertIn("return v60;", text)
 
+    def test_edits_cannot_drop_strings_or_calls(self) -> None:
+        body = 'int g(void) {\n  if (g_mode) {\n    puts("len %d");\n  }\n  return CONCAT11(FUN_00001000(1), 2);\n}\n'
+        path = next(self.src.glob("0x00002000_*.c"))
+        path.write_text(INCLUDES + body, encoding="utf-8")
+        for old, new, lost in (
+            ('"len %d"', '"len %zd"', '"len %d"'),
+            ("FUN_00001000(1)", "1", "FUN_00001000"),
+        ):
+            self.assertIn(lost, self.call("edit_function", "0x2000", old, new))
+            self.assertIn(lost, self.call("rewrite_function", "0x2000", body.replace(old, new)))
+        self.assertEqual(path.read_text(encoding="utf-8"), INCLUDES + body)
+        # A rejected edit must not keep the file locked for the other agents.
+        self.assertIn("Edited", self.call_as("Other", "edit_function", "0x2000",
+                                             "CONCAT11(FUN_00001000(1), 2)", "FUN_00001000(1)"))
+
     def test_code_written_before_a_rename_cannot_undo_it(self) -> None:
         self.call("rename_symbol", "FUN_00001000", "parse")
         self.call("rename_symbol", "parse", "parse_packet")
@@ -261,7 +276,7 @@ class RenameExclusionTests(SourceTestCase):
         self.assertIn("struct ctx -> struct conn",
                       self.call("rewrite_function", "0x2000", "int g(struct  ctx *c) { return 1; }"))
         self.assertIn("Rewrote",
-                      self.call("rewrite_function", "0x2000", "int g(struct conn *ctx) { return 1; }"))
+                      self.call("rewrite_function", "0x2000", "int g(struct conn *ctx) { return parse(1); }"))
 
     def test_renaming_back_allows_the_original_name_again(self) -> None:
         self.call("rename_symbol", "FUN_00001000", "parse")
@@ -296,8 +311,9 @@ class CallGraphFreshnessTests(SourceTestCase):
         self.assertEqual((graph.addr_of("parse"), graph.addr_of("FUN_00001000")), ("1000", None))
 
     def test_edits_update_call_edges_and_signatures(self) -> None:
-        self.call("edit_function", "0x2000", "FUN_00001000(g_mode)", "0")
-        self.assertIn("No static caller", self.call("get_callers", "0x1000"))
+        self.assertIn("No static caller", self.call("get_callers", "0x2000"))
+        self.call("edit_function", "0x1000", "return a;", "return a + g();")
+        self.assertIn("| FUN_00001000", self.call("get_callers", "0x2000"))
         self.call("edit_function", "0x1000", "(int a)", "(int a, int b)")
         self.assertIn("int a, int b", self.call("browse_functions"))
 

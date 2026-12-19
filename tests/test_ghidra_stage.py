@@ -1,16 +1,19 @@
 """Which exported Ghidra functions count as code of the binary."""
 from __future__ import annotations
 
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from pipeline.elf import read_only_segments
 from pipeline.stages.ghidra import (
     FunctionContext,
     dedup_overlap_entries,
     filter_runtime_contexts,
     remove_old_project,
+    restore_short_strings,
 )
 
 
@@ -67,6 +70,59 @@ class DedupTests(unittest.TestCase):
             ("00002000", "shared", "", ops(0x2000)),
             ("00003000", "no_pcode", "", ""),
         )), [])
+
+
+class ShortStringTests(unittest.TestCase):
+    read_only = [(0x1000, b"0\0ti\r\n\0\0\t\0\0\0\xff\xfe\0\0a\"\\\0open")]
+
+    def restored(self, code: str) -> str:
+        return restore_short_strings(code, self.read_only)
+
+    def test_text_arguments_become_literals(self) -> None:
+        self.assertEqual(
+            self.restored("f(&DAT_00001000); f(x,&DAT_00001004,&DAT_00001010);"),
+            'f("0"); f(x,"\\r\\n","a\\"\\\\");',
+        )
+
+    def test_anything_else_is_left_alone(self) -> None:
+        for code in (
+            "f(&DAT_00001007);",  # empty
+            "f(&DAT_00001008);",  # the number 9
+            "f(&DAT_0000100c);",  # binary
+            "f(&DAT_00001014);",  # not terminated
+            "f(&DAT_00009000);",  # writable or unmapped
+            "f(DAT_00001000); x = (&DAT_00001000)[i]; y = a + (&DAT_00001000)[i];",
+        ):
+            self.assertEqual(self.restored(code), code)
+
+    def elf(self, endian: str, is_64bit: bool) -> bytes:
+        segments = ((1, 5, b"code"), (1, 6, b"data"), (4, 4, b"note"))
+        header = 64 if is_64bit else 52
+        size = 56 if is_64bit else 32
+        table, body = b"", b""
+        for index, (kind, flags, content) in enumerate(segments):
+            offset, address = header + 3 * size + len(body), 0x1000 * (index + 1)
+            if is_64bit:
+                table += struct.pack(endian + "IIQQQQQQ", kind, flags, offset, address, 0, 4, 4, 4)
+            else:
+                table += struct.pack(endian + "8I", kind, offset, address, 0, 4, 4, flags, 4)
+            body += content
+        ident = b"\x7fELF" + bytes([2 if is_64bit else 1, 1 if endian == "<" else 2]) + bytes(10)
+        rest = struct.pack(
+            endian + ("HHIQQQIHHH" if is_64bit else "HHIIIIIHHH"),
+            2, 0, 1, 0, header, 0, 0, header, size, len(segments),
+        )
+        return (ident + rest).ljust(header, b"\0") + table + body
+
+    def test_only_loaded_segments_that_are_not_writable_are_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "binary"
+            for endian in "<>":
+                for is_64bit in (False, True):
+                    path.write_bytes(self.elf(endian, is_64bit))
+                    self.assertEqual(read_only_segments(path, 0x10000), [(0x11000, b"code")])
+            path.write_bytes(b"not an ELF file")
+            self.assertEqual(read_only_segments(path), [])
 
 
 class ProjectDirTests(unittest.TestCase):
