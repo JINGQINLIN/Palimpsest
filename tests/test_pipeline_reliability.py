@@ -202,6 +202,11 @@ class ReviewFailureTests(unittest.TestCase):
         failures, _ = self.review(llm, enable_prescan=True)
         self.assertEqual(failures, ["Pre-Scan: provider down"])
 
+    def test_prescan_without_summary_says_why_it_stopped(self) -> None:
+        _, output = self.review(make_llm(lambda kw: False), enable_prescan=True)
+        self.assertIn("did not produce a summary", output)
+        self.assertIn("stopped by the model", output)
+
 
 class MainFlowTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -185,6 +185,26 @@ def restore_short_strings(code: str, read_only: list[tuple[int, bytes]]) -> str:
     return _LABEL_ARGUMENT_RE.sub(literal, code)
 
 
+# An object, then any [index], .field or ->field, then ._<offset>_<size>_
+_PART_RE = re.compile(
+    r"(?P<object>\b[A-Za-z_]\w*(?:\[[^][]*\]|(?:\.|->)(?!_\d+_\d+_)\w+)*)"
+    r"\._(?P<offset>\d+)_(?P<size>[1248])_(?!\w)"
+)
+
+
+def rewrite_partial_accesses(code: str) -> str:
+    """Write ``x._2_4_``, Ghidra's "4 bytes of x at offset 2", as valid C."""
+    def access(match: re.Match[str]) -> str:
+        address = f"&{match['object']}"
+        if offset := int(match["offset"]):
+            address = f"((char *){address} + {offset})"
+        return f"(*(undefined{match['size']} *){address})"
+
+    while (rewritten := _PART_RE.sub(access, code)) != code:
+        code = rewritten
+    return code
+
+
 async def _address_shift(session, binary: str) -> int:
     """Distance between the addresses in the ELF file and those Ghidra uses."""
     metadata = await _call(session, "list_project_binary_metadata", binary_name=binary)
@@ -264,6 +284,93 @@ async def _list_functions(session, binary: str) -> list[dict]:
     return functions
 
 
+async def _decompile(session, binary: str, address: str) -> dict:
+    # Ghidra expects unpadded hex addresses (e.g. 0xa14c, not 0x0000a14c).
+    return await _call(
+        session,
+        "decompile_function",
+        binary_name=binary,
+        name_or_address="0x" + (address.lstrip("0") or "0"),
+    )
+
+
+def callees_first(contexts: dict[str, FunctionContext]) -> list[str]:
+    """Order addresses so that functions come after the ones they mention."""
+    by_name = {ctx.ghidra_name: addr for addr, ctx in contexts.items()}
+    order: dict[str, None] = {}
+    entered: set[str] = set()
+    stack = [(addr, False) for addr in sorted(contexts, reverse=True)]
+    while stack:
+        addr, done = stack.pop()
+        if done:
+            order[addr] = None
+        elif addr not in entered:
+            entered.add(addr)
+            stack.append((addr, True))
+            words = set(re.findall(r"\w+", contexts[addr].code))
+            stack += [(by_name[word], False) for word in sorted(words & by_name.keys())]
+    return list(order)
+
+
+# vprintf and its relatives end in (..., format, va_list). Passing the address of
+# an own argument list means that the function itself takes "format, ...".
+_OWN_VA_LIST_RE = re.compile(
+    r"\bv\w*(?:printf|scanf|syslog)\s*\([^;]*?,\s*(?:\([^()]*\)\s*)?(\w+)\s*,\s*&\w+\s*\)"
+)
+
+
+def known_prototype(signature: str, code: str) -> str:
+    """The part of a decompiled signature that is safe to fix, or "".
+
+    "No parameters" and "no result" only mean that the decompiler saw none, and
+    fixing them would hide real ones from the callers.
+    """
+    signature = signature.strip().rstrip(";")
+    if not signature or re.search(r"\(\s*(?:void)?\s*\)$", signature):
+        return ""
+    if variadic := _OWN_VA_LIST_RE.search(code):
+        signature, found = re.subn(rf"\b{variadic[1]}\b.*\)$", f"{variadic[1]},...)", signature)
+        if not found:
+            return ""
+    return re.sub(r"^void(?=\s+\w+\s*\()", "undefined", signature)
+
+
+async def _fix_prototypes(session, binary: str, functions: list[dict], console: Console) -> None:
+    """Tell Ghidra the parameters of the program's own functions.
+
+    Ghidra guesses the arguments of a call to a function without a prototype
+    and often leaves them out. Import stubs have no body to learn from; their
+    calls keep the arguments Ghidra finds at the call site.
+    """
+    contexts = {}
+    for func in functions:
+        data = await _decompile(session, binary, func["address"])
+        contexts[func["address"]] = FunctionContext(
+            func["address"], func["name"], data.get("code") or "", data.get("pcode") or ""
+        )
+    contexts = {addr: ctx for addr, ctx in contexts.items() if not _is_import_stub(ctx)}
+
+    fixed, refused = 0, 0
+    for addr in callees_first(contexts):
+        # Decompiled again, because the prototypes of its callees are known now.
+        data = await _decompile(session, binary, addr)
+        prototype = known_prototype(data.get("signature") or "", data.get("code") or "")
+        if not prototype:
+            continue
+        try:
+            await _call(
+                session,
+                "set_function_prototype",
+                binary_name=binary,
+                function_name_or_address="0x" + (addr.lstrip("0") or "0"),
+                prototype=prototype,
+            )
+            fixed += 1
+        except RuntimeError:
+            refused += 1
+    print_item(console, "prototypes", f"{fixed} set, {refused} not accepted by Ghidra")
+
+
 async def _decompile_all(
     session,
     binary: str,
@@ -286,15 +393,9 @@ async def _decompile_all(
             addr = func["address"]
             progress.update(task, description=f"0x{addr}  {func['name']}")
             try:
-                # Ghidra expects unpadded hex addresses (e.g. 0xa14c, not 0x0000a14c).
-                ghidra_addr = "0x" + (addr.lstrip("0") or "0")
-                data = await _call(
-                    session,
-                    "decompile_function",
-                    binary_name=binary,
-                    name_or_address=ghidra_addr,
-                )
-                code = restore_short_strings(_normalize_code(data.get("code") or ""), read_only)
+                data = await _decompile(session, binary, addr)
+                code = _normalize_code(data.get("code") or "")
+                code = rewrite_partial_accesses(restore_short_strings(code, read_only))
                 if code:
                     pcode = str(data.get("pcode") or "")
                     ctx = FunctionContext(address=addr, ghidra_name=func["name"], code=code, pcode=pcode)
@@ -365,6 +466,8 @@ async def fetch(
 
             functions = await _list_functions(session, binary)
             print_item(console, "functions", len(functions))
+
+            await _fix_prototypes(session, binary, functions, console)
 
             read_only = read_only_segments(binary_path, await _address_shift(session, binary))
             ok, failed = await _decompile_all(

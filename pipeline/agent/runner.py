@@ -63,7 +63,8 @@ def _run_prescan_phase(
     overview = (
         f"{len(graph.nodes)} functions in catalog. "
         f"Use browse_functions to survey, then group by domain. "
-        f"Call generate_catalog_summary to persist your analysis. "
+        f"You have {_PRESCAN_ITERATIONS} turns. Only what generate_catalog_summary "
+        f"has saved is kept, so call it as soon as a section is done. "
         f"Output goes to {summary_path}."
     )
     system = [
@@ -80,12 +81,13 @@ def _run_prescan_phase(
         "orphan functions.  Audit signature mismatches and struct coverage. "
         "Call scan_residual_noise (rule-based) before writing noise_report — "
         "use its priority_files as the hotspot list (do not invent counts). "
-        "Build a dependency map by depth layers.  Call generate_catalog_summary "
-        "incrementally or in one final call with all sections."
+        "Build a dependency map by depth layers.  Save every section with "
+        "generate_catalog_summary as soon as it is done, not all at the end."
     )
     messages = [{"role": "user", "content": kickoff}]
 
-    final_text = ""
+    turns = 0
+    last_stop = None
     try:
         runner = llm.client.beta.messages.tool_runner(
             model=llm.model,
@@ -100,12 +102,12 @@ def _run_prescan_phase(
             calls = 0
             for message in runner:
                 usage.add_anthropic(getattr(message, "usage", None))
+                turns += 1
+                last_stop = getattr(message, "stop_reason", None)
                 for block in message.content:
                     if block.type == "tool_use":
                         calls += 1
                         status.update(f"pre-scan · calls {calls}")
-                    elif block.type == "text" and block.text.strip():
-                        final_text = block.text.strip()
     except Exception as exc:
         console.print(f"  [yellow]pre-scan failed:[/yellow] {exc}")
         return usage, [f"Pre-Scan: {exc}"]
@@ -119,6 +121,11 @@ def _run_prescan_phase(
             console.print("  [yellow]pre-scan summary is not valid JSON[/yellow]")
     else:
         console.print("  [yellow]pre-scan did not produce a summary file[/yellow]")
+    # A tool call that nothing follows means that the turns ran out.
+    if turns >= _PRESCAN_ITERATIONS and last_stop == "tool_use":
+        print_item(console, "note", f"stopped after {turns} turns; summary may be incomplete")
+    elif not summary_path.is_file():
+        print_item(console, "note", f"stopped by the model after {turns} turns ({last_stop})")
 
     print_item(console, "pre-scan tokens", usage.format())
     return usage, []

@@ -9,11 +9,14 @@ from unittest import mock
 
 from pipeline.elf import read_only_segments
 from pipeline.stages.ghidra import (
+    callees_first,
     FunctionContext,
     dedup_overlap_entries,
     filter_runtime_contexts,
+    known_prototype,
     remove_old_project,
     restore_short_strings,
+    rewrite_partial_accesses,
 )
 
 
@@ -123,6 +126,54 @@ class ShortStringTests(unittest.TestCase):
                     self.assertEqual(read_only_segments(path, 0x10000), [(0x11000, b"code")])
             path.write_bytes(b"not an ELF file")
             self.assertEqual(read_only_segments(path), [])
+
+
+class PrototypeTests(unittest.TestCase):
+    def test_callees_come_before_callers_even_with_recursion(self) -> None:
+        bodies = {"1": "FUN_2(); FUN_3();", "2": "FUN_3(); FUN_2();", "3": "puts();", "4": "FUN_5();", "5": "FUN_4();"}
+        order = callees_first({
+            addr: FunctionContext(addr, f"FUN_{addr}", f"void FUN_{addr}(void) {{ {body} }}", "")
+            for addr, body in bodies.items()
+        })
+        self.assertEqual(sorted(order), sorted(bodies))
+        self.assertLess(order.index("3"), order.index("2"))
+        self.assertLess(order.index("2"), order.index("1"))
+
+    def test_only_what_the_decompiler_saw_is_fixed(self) -> None:
+        for signature, expected in (
+            ("int FUN_1(int param_1,byte *param_2);", "int FUN_1(int param_1,byte *param_2)"),
+            ("void FUN_1(int param_1);", "undefined FUN_1(int param_1)"),
+            ("void *FUN_1(int param_1);", "void *FUN_1(int param_1)"),
+            ("int FUN_1(void);", ""),
+            ("", ""),
+        ):
+            self.assertEqual(known_prototype(signature, ""), expected)
+
+    def test_functions_that_build_an_argument_list_are_variadic(self) -> None:
+        signature = "int send(int param_1,char *param_2,undefined4 param_3);"
+        for call, expected in (
+            ("vsnprintf(buf,0x1000,param_2,&uStack_4);", "int send(int param_1,char *param_2,...)"),
+            ("vsyslog(4,(char *)param_2,&stack0x00000000);", "int send(int param_1,char *param_2,...)"),
+            ("vfprintf(stderr,local_8,&uStack_4);", ""),
+            # The caller's list is only passed on.
+            ("vsnprintf(buf,0x1000,param_2,param_3);", signature.rstrip(";")),
+        ):
+            self.assertEqual(known_prototype(signature, "{ " + call + " }"), expected)
+
+
+class PartialAccessTests(unittest.TestCase):
+    def test_partial_accesses_become_valid_c(self) -> None:
+        for code, expected in (
+            ("x._0_2_ = 1;", "(*(undefined2 *)&x) = 1;"),
+            ("f(a.sa_data._2_4_);", "f((*(undefined4 *)((char *)&a.sa_data + 2)));"),
+            ("p->b[i + 1]._1_1_", "(*(undefined1 *)((char *)&p->b[i + 1] + 1))"),
+            ("a[b._0_1_]._2_2_", "(*(undefined2 *)((char *)&a[(*(undefined1 *)&b)] + 2))"),
+        ):
+            self.assertEqual(rewrite_partial_accesses(code), expected)
+
+    def test_sizes_without_a_c_type_are_left_alone(self) -> None:
+        for code in ("x._0_3_", "x._0_16_", "x._field", "f()._0_4_"):
+            self.assertEqual(rewrite_partial_accesses(code), code)
 
 
 class ProjectDirTests(unittest.TestCase):
