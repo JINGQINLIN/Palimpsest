@@ -21,6 +21,7 @@ from pipeline.codeql import (
 from pipeline.console import print_item, print_step
 from pipeline.llm import TokenUsage, client_from_config
 from pipeline.outputs import (
+    finished_functions,
     prepare_package_dirs,
     reset_core_outputs,
     reset_registry_files,
@@ -63,7 +64,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip package-side CodeQL database creation (Claris builds the DB from codeql/src).",
     )
-    parser.add_argument(
+    raw_source = parser.add_mutually_exclusive_group()
+    raw_source.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue a run whose reconstruction stopped early: keep its raw package and "
+             "finished functions, and run only the rest.",
+    )
+    raw_source.add_argument(
         "--pin-raw-from",
         type=Path,
         default=None,
@@ -152,14 +160,15 @@ def _load_and_filter_contexts(raw_dir: Path) -> tuple[dict, int, int]:
 
 
 def _setup_outputs_and_registries(
-    package_dir: Path,
+    package_dir: Path, *, resume: bool = False
 ) -> tuple[Path, Path]:
-    reset_core_outputs(package_dir)
+    reset_core_outputs(package_dir, keep_functions=resume)
     prepare_package_dirs(package_dir)
     registry_path = package_dir / REGISTRY_SUBDIR / "symbol_registry.sqlite3"
     struct_registry_path = package_dir / REGISTRY_SUBDIR / "struct_registry.sqlite3"
-    reset_registry_files(registry_path)
-    reset_registry_files(struct_registry_path)
+    if not resume:
+        reset_registry_files(registry_path)
+        reset_registry_files(struct_registry_path)
     return registry_path, struct_registry_path
 
 
@@ -222,11 +231,7 @@ def _run_pipeline_body(
 
     # Strict experiment invariant: every selected binary function must have a
     # real Palimpsest result.  Do not build a mixed or partial repository.
-    produced = sum(
-        1
-        for path in (package_dir / FUNCTIONS_SUBDIR).glob("0x*/named.c")
-        if path.is_file()
-    )
+    produced = len(finished_functions(package_dir))
     if failed or skipped or produced != len(contexts):
         write_registry_exports(package_dir, registry)
         write_skipped_log(package_dir, skipped)
@@ -271,11 +276,7 @@ def _print_final_summary(
     package_dir: Path,
     ablation,
 ) -> None:
-    produced = sum(
-        1
-        for path in (package_dir / FUNCTIONS_SUBDIR).glob("0x*/named.c")
-        if path.is_file()
-    )
+    produced = len(finished_functions(package_dir))
     failed_functions = sum(1 for address, _ in failed if address != "package")
     not_run = max(0, len(contexts) - produced - failed_functions - len(skipped))
     print_step(console, "[green]Done[/green]")
@@ -338,11 +339,7 @@ def _write_completeness_manifest(
     review_failures: list[str] | None = None,
     syntax_check: dict | None = None,
 ) -> None:
-    produced = sum(
-        1
-        for path in (package_dir / FUNCTIONS_SUBDIR).glob("0x*/named.c")
-        if path.is_file()
-    )
+    produced = len(finished_functions(package_dir))
     created = codeql_ok if codeql_database_created is None else codeql_database_created
     payload = {
         "selected_functions": selected,
@@ -399,7 +396,7 @@ def main() -> int:
 
     package_dir = package_dir_for(args.binary, args.output_dir)
     raw_dir = package_dir / RAW_PACKAGE_SUBDIR
-    if not ensure_raw_package(args.binary, raw_dir, config, pin_raw_from=args.pin_raw_from):
+    if not args.resume and not ensure_raw_package(args.binary, raw_dir, config, pin_raw_from=args.pin_raw_from):
         return 1
 
     try:
@@ -414,8 +411,19 @@ def main() -> int:
         print_item(console, "runtime", runtime_filtered)
         return 1
 
+    if args.resume:
+        finished = finished_functions(package_dir) & contexts.keys()
+        if not finished or len(finished) == len(contexts):
+            console.print(
+                f"[red]error:[/red] --resume needs a partly finished reconstruction; "
+                f"{len(finished)}/{len(contexts)} functions are done in {package_dir}"
+            )
+            return 1
+
     binary_name = safe_dir_name(args.binary.name)
-    registry_path, struct_registry_path = _setup_outputs_and_registries(package_dir)
+    registry_path, struct_registry_path = _setup_outputs_and_registries(
+        package_dir, resume=args.resume
+    )
 
     llm = client_from_config(config)
     registry = NamingRegistry(registry_path)
@@ -506,7 +514,7 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except KeyboardInterrupt:
         # Worker threads may be blocked in HTTP calls. A hard exit is safe for
-        # experiment integrity because partial packages are always rejected and
-        # fully reset on the next run.
+        # experiment integrity because partial packages are always rejected; the
+        # next run resets them or, with --resume, completes them.
         console.print("\n[yellow]Interrupted; partial package rejected.[/yellow]")
         os._exit(130)

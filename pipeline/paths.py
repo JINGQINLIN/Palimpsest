@@ -10,6 +10,7 @@ REGISTRY_SUBDIR = "reconstruction/registry"
 CODEQL_SUBDIR = "codeql/src"
 CODEQL_DB_SUBDIR = "codeql/db"
 REPORTS_SUBDIR = "reports"
+TRUNCATED_SUBDIR = "reconstruction/truncated"
 OUTPUT_DIR = Path("output")
 CONTEXTS_DIR = Path("contexts")
 # Bundled libc headers; they are copied next to the exported sources.

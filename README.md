@@ -80,6 +80,14 @@ Example:
 python main.py .\samples\udhcpd_dir895.bin
 ```
 
+If reconstruction stops early (a function still fails after the retries, or you
+interrupt it), continue with the same command plus `--resume`. Finished functions
+are kept and only the rest is run. Keep the model and settings the same.
+
+```bash
+python main.py .\samples\udhcpd_dir895.bin --resume
+```
+
 ## Example Output
 
 ```text
@@ -333,6 +341,13 @@ python main.py 固件路径
 
 ```bash
 python main.py .\samples\udhcpd_dir895.bin
+```
+
+如果重建中途停止（某个函数重试后仍然失败，或手动中断），用同样的命令加上
+`--resume` 继续：已完成的函数会保留，只运行剩下的部分。模型和设置请保持不变。
+
+```bash
+python main.py .\samples\udhcpd_dir895.bin --resume
 ```
 
 ## 输出示例

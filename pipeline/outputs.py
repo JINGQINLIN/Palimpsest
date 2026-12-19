@@ -12,6 +12,7 @@ from pipeline.paths import (
     FUNCTIONS_SUBDIR,
     REGISTRY_SUBDIR,
     REPORTS_SUBDIR,
+    TRUNCATED_SUBDIR,
     TYPES_HEADER_FILENAME,
 )
 from pipeline.registry import NamingRegistry
@@ -23,8 +24,21 @@ def prepare_package_dirs(package_dir: Path) -> None:
         (package_dir / sub).mkdir(parents=True, exist_ok=True)
 
 
-def reset_core_outputs(package_dir: Path) -> None:
-    for sub in (FUNCTIONS_SUBDIR, REGISTRY_SUBDIR, CODEQL_SUBDIR, CODEQL_DB_SUBDIR):
+def finished_functions(package_dir: Path) -> set[str]:
+    """Addresses of the functions whose reconstruction is complete on disk."""
+    return {
+        path.parent.name.removeprefix("0x")
+        for path in (package_dir / FUNCTIONS_SUBDIR).glob("0x*/named.c")
+        if path.is_file()
+    }
+
+
+def reset_core_outputs(package_dir: Path, *, keep_functions: bool = False) -> None:
+    """Delete old results; ``keep_functions`` spares those a resumed run builds on."""
+    outdated = [CODEQL_SUBDIR, CODEQL_DB_SUBDIR, TRUNCATED_SUBDIR]
+    if not keep_functions:
+        outdated += [FUNCTIONS_SUBDIR, REGISTRY_SUBDIR]
+    for sub in outdated:
         path = package_dir / sub
         if path.exists():
             shutil.rmtree(path)

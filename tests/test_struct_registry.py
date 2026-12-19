@@ -87,7 +87,7 @@ class StructRegistryTests(unittest.TestCase):
                         result = process_function(
                             binary_name="test", address=1, ghidra_name="f", raw_decompile=raw,
                             known_symbols={}, unknown_symbols=[], registry=None, struct_registry=reg,
-                            llm=None, structure_context="", naming_context="",
+                            llm=None, structure_context="", naming_context="", usage=TokenUsage(),
                         )
                     expected = candidate if repaired else raw
                     self.assertEqual(result.structured, expected)

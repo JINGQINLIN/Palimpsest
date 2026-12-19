@@ -18,6 +18,7 @@ from pipeline.agent.graph import CallGraph
 from pipeline.agent.runner import _SPECIALIST_AGENTS, run_agent_review
 from pipeline.agent.session import ReviewSession
 from pipeline.agent.tools._edit import build_edit_tools
+from pipeline.llm import OutputLimitError, TokenUsage
 from pipeline.registry import NamingRegistry, StructRegistry
 from pipeline.stages.ghidra import FunctionContext
 
@@ -294,6 +295,83 @@ class MainFlowTests(unittest.TestCase):
         path = self.write_raw(raw)
         self.assertFalse(main_module.ensure_raw_package(Path("fw.bin"), raw, self.config))
         self.assertTrue(path.is_file())
+
+
+class ResumeTests(unittest.TestCase):
+    """main() with a model that answers with the code it was given."""
+
+    codes = {
+        "00001000": "int FUN_00001000(int param_1)\n{\n  return param_1;\n}",
+        "00002000": "int FUN_00002000(void)\n{\n  return FUN_00001000(7);\n}",
+    }
+
+    def setUp(self) -> None:
+        tmp = TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.package = Path(tmp.name) / "out"
+        self.pin = Path(tmp.name) / "pin"
+        self.pin.mkdir()
+        for addr, code in self.codes.items():
+            ctx = FunctionContext(address=addr, ghidra_name=f"FUN_{addr}", code=code)
+            (self.pin / f"{addr}.json").write_text(ctx.to_json(), encoding="utf-8")
+        self.calls: list[tuple[str, int]] = []
+
+    def llm(self, limit_needed: int, scale: int = 1) -> Mock:
+        def complete(prompt, max_tokens):
+            addr = "00002000" if "int FUN_00002000(" in prompt else "00001000"
+            self.calls.append((addr, scale))
+            if addr == "00002000" and scale < limit_needed:
+                raise OutputLimitError(scale, "hmm", "", TokenUsage(output=1000))
+            return f"<structured>{self.codes[addr]}</structured>", TokenUsage(output=1)
+
+        llm = Mock(model="test-model")
+        llm.complete.side_effect = complete
+        llm.with_more_output.side_effect = lambda: self.llm(limit_needed, scale * 2)
+        return llm
+
+    def run_main(self, llm, *flags: str) -> tuple[int, str]:
+        config = PipelineConfig(
+            anthropic_api_key="test", anthropic_base_url="http://localhost",
+            reconstruction_model="test-model", codeql_exe="codeql",
+            ablation=AblationConfig(
+                skip_naming=True, skip_agent_review=True, skip_codeql_build=True,
+            ),
+        )
+        console = quiet_console()
+        self.calls.clear()
+        argv = ["main.py", "fw.bin", "--output-dir", str(self.package), *flags]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(main_module, "console", console),
+            patch.object(main_module, "load_config", return_value=config),
+            patch.object(main_module, "client_from_config", return_value=llm),
+        ):
+            return main_module.main(), console.file.getvalue()
+
+    def test_retry_after_the_output_limit_gets_more_room_and_counts_both(self) -> None:
+        code, output = self.run_main(self.llm(limit_needed=2), "--pin-raw-from", str(self.pin))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [("00001000", 1), ("00002000", 1), ("00002000", 2)])
+        self.assertIn("out 1.0K", output)
+        partial = self.package / "reconstruction" / "truncated" / "0x00002000.txt"
+        self.assertIn("hmm", partial.read_text(encoding="utf-8"))
+
+    def test_resume_runs_only_what_is_missing(self) -> None:
+        self.assertEqual(
+            self.run_main(self.llm(limit_needed=9), "--pin-raw-from", str(self.pin))[0], 2
+        )
+        code, _ = self.run_main(self.llm(limit_needed=1), "--resume")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls, [("00002000", 1)])
+        self.assertEqual(len(list((self.package / "codeql" / "src").glob("0x*.c"))), 2)
+
+    def test_resume_without_a_partial_run_changes_nothing(self) -> None:
+        self.run_main(self.llm(limit_needed=1), "--pin-raw-from", str(self.pin))
+        sources = self.package / "codeql" / "src"
+        code, output = self.run_main(self.llm(limit_needed=1), "--resume")
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("2/2 functions are done", output)
+        self.assertEqual(len(list(sources.glob("0x*.c"))), 2)
 
 
 if __name__ == "__main__":

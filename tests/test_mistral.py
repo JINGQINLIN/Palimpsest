@@ -8,7 +8,7 @@ import anthropic
 import httpx
 from anthropic import beta_tool
 
-from pipeline.llm import LLMClient, TokenUsage
+from pipeline.llm import LLMClient, OutputLimitError, TokenUsage
 from pipeline.mistral import MistralTransport, is_mistral
 
 
@@ -70,8 +70,18 @@ class MistralTests(unittest.TestCase):
         self.assertNotIn("thinking", self.body())
 
     def test_truncated_answer_is_rejected(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "max_tokens"):
-            self.client(reply("partial", finish="length")).complete("hi")
+        thinking = {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]}
+        llm = self.client(reply([thinking, {"type": "text", "text": "par"}], finish="length"))
+        with self.assertRaisesRegex(OutputLimitError, "3 characters of thinking, 3 of answer") as caught:
+            llm.complete("hi", max_tokens=100)
+        self.assertEqual(caught.exception.usage, TokenUsage(input=100, output=10))
+
+    def test_more_output_doubles_the_limit_of_a_copy(self) -> None:
+        llm = self.client(reply("OK"), reply("OK"))
+        llm.with_more_output().complete("hi", max_tokens=32768)
+        self.assertEqual(self.body()["max_tokens"], 65536)
+        llm.complete("hi", max_tokens=32768)
+        self.assertEqual(self.body()["max_tokens"], 32768)
 
     def test_tool_round_trip_keeps_reasoning_and_system_prompt(self) -> None:
         thinking = {"type": "thinking", "thinking": [{"type": "text", "text": "add them"}]}
