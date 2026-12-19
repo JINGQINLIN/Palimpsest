@@ -24,6 +24,7 @@ Include strategy (revised 2026-07):
 """
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 from pipeline.paths import STUB_HEADER_FILENAME
@@ -45,6 +46,7 @@ STUB_HEADER = r"""#ifndef RECOPILOT_STUBS_H
    in pipeline/registry/header.py: types.h skips rendering of
    stat/sockaddr_in/timeval/fd_set/passwd and other standard-library
    structs; definitions come from these #includes instead. */
+#include <stdbool.h>  /* Ghidra emits bool, true and false */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,6 +136,15 @@ int ___system(const char *command);
 """
 
 
+SYSROOT = Path(__file__).parent / "sysroot"
+
+
 def write_stub_header(codeql_dir: Path) -> None:
+    """Write the stub header and the libc declarations it includes.
+
+    --build-mode=none searches the source root for headers. Without the bundled
+    ones a host that lacks Linux headers loses every libc type and prototype.
+    """
     codeql_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(SYSROOT, codeql_dir / SYSROOT.name, dirs_exist_ok=True)
     (codeql_dir / STUB_HEADER_FILENAME).write_text(STUB_HEADER, encoding="utf-8")

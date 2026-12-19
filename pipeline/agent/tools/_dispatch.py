@@ -48,7 +48,7 @@ def build_dispatch_tools(session: ReviewSession) -> list:
             callee_info = catalog.get(callee_node.addr)
 
         # Read dispatcher body
-        text = node.path.read_text(encoding="utf-8", errors="ignore")
+        text = graph.read_source(node)
         evidence_parts: list[str] = []
         confirmed = False
         signature_compatible = False

@@ -43,9 +43,19 @@ class FunctionCatalog:
 
     def __init__(self, graph: CallGraph, package_dir: Path | None = None) -> None:
         self.graph = graph
+        self._package_dir = package_dir
         self._infos: dict[str, FunctionInfo] = {}
-        self._caller_counts = self._count_callers(graph)
-        self._build(package_dir)
+        self._version = -1
+        self._sync()
+
+    def _sync(self) -> None:
+        """Rebuild the metadata if any source changed since the last query."""
+        with self.graph.source_lock:
+            version = self.graph.refresh()
+            if version != self._version:
+                self._caller_counts = self._count_callers(self.graph)
+                self._infos = self._build(self._package_dir)
+                self._version = version
 
     @staticmethod
     def _count_callers(graph: CallGraph) -> dict[str, int]:
@@ -68,7 +78,8 @@ class FunctionCatalog:
             return text[:_NAMING_MAP_MAX_CHARS] + "\n...(truncated)"
         return text
 
-    def _build(self, package_dir: Path | None) -> None:
+    def _build(self, package_dir: Path | None) -> dict[str, FunctionInfo]:
+        infos: dict[str, FunctionInfo] = {}
         called_names = {name for node in self.graph.nodes.values() for name in node.callees}
         for addr, node in self.graph.nodes.items():
             text = node.path.read_text(encoding="utf-8", errors="ignore")
@@ -76,7 +87,7 @@ class FunctionCatalog:
             indirect = tuple(find_indirect_call_sites(text))
             placeholders = tuple(sorted(node.placeholders))
             caller_count = self._caller_counts.get(addr, 0)
-            self._infos[addr] = FunctionInfo(
+            infos[addr] = FunctionInfo(
                 addr=addr,
                 name=node.name,
                 signature=parsed.get("signature", node.name),
@@ -91,15 +102,19 @@ class FunctionCatalog:
                 body_preview=function_body_preview(text),
                 naming_map=self._naming_map_for(package_dir, addr),
             )
+        return infos
 
     def get(self, address: str) -> FunctionInfo | None:
         node = self.graph.resolve(address)
         if node is None:
             return None
+        self._sync()
         return self._infos.get(node.addr)
 
     def all_infos(self) -> list[FunctionInfo]:
-        return [self._infos[a] for a in sorted(self._infos)]
+        self._sync()
+        infos = self._infos
+        return [infos[a] for a in sorted(infos)]
 
     def browse(self, *, filter_name: str = "all", query: str = "") -> list[FunctionInfo]:
         filt = (filter_name or "all").strip().lower()
@@ -182,7 +197,7 @@ class FunctionCatalog:
             return []
         hits: list[tuple[str, int, str]] = []
         for caller in self.graph.callers(address):
-            text = caller.path.read_text(encoding="utf-8", errors="ignore")
+            text = self.graph.read_source(caller)
             for lineno, snippet in find_direct_call_sites(text, node.name, limit=limit):
                 hits.append((caller.addr, lineno, snippet))
                 if len(hits) >= limit:
@@ -196,8 +211,9 @@ class FunctionCatalog:
             return []
         hits: list[tuple[str, int, str]] = []
         lower = needle.lower()
+        self.graph.refresh()
         for addr, node in self.graph.nodes.items():
-            for lineno, line in enumerate(node.path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            for lineno, line in enumerate(self.graph.read_source(node).splitlines(), 1):
                 if lower in line.lower():
                     hits.append((addr, lineno, line.strip()[:_SEARCH_SNIPPET_MAX_CHARS]))
                     if len(hits) >= limit:

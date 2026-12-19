@@ -98,7 +98,10 @@ def build_naming_tools(session: ReviewSession) -> list:
 
             # Replace across all source files
             pattern = re.compile(rf"\b{re.escape(placeholder)}\b")
-            occurrences, files = _replace_across_files(session, pattern, canonical)
+            with session.graph.source_lock:
+                occurrences, files = _replace_across_files(session, pattern, canonical)
+                if occurrences:
+                    session.retire_name(placeholder, canonical)
             session.record_change({
                 "tool": "batch_resolve_symbols",
                 "placeholder": placeholder,

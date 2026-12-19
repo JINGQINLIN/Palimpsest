@@ -66,7 +66,7 @@ def build_types_tools(session: ReviewSession) -> list:
                 if caller_info is None:
                     continue
                 # Read the caller source to find call sites for this callee
-                text = caller.path.read_text(encoding="utf-8", errors="ignore")
+                text = graph.read_source(caller)
                 for lineno, line in enumerate(text.splitlines(), 1):
                     if info.name not in line or "(" not in line:
                         continue
@@ -145,7 +145,7 @@ def build_types_tools(session: ReviewSession) -> list:
             return err
         if session.struct_registry is None:
             return "error: struct registry not available"
-        text = node.path.read_text(encoding="utf-8", errors="ignore")
+        text = session.graph.read_source(node)
         report = run_field_coherence(text, session.struct_registry.get_all())
         if report.ok:
             return f"0x{node.addr} ({node.name}): {report.summary()}"

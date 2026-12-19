@@ -12,7 +12,12 @@ from rich.console import Console
 
 from config import load_config
 from pipeline.agent import run_agent_review
-from pipeline.codeql import apply_registry_and_export_sources, create_codeql_database
+from pipeline.agent.syntax_utils import check_all_files
+from pipeline.codeql import (
+    apply_registry_and_export_sources,
+    create_codeql_database,
+    finalize_codeql_sources,
+)
 from pipeline.console import print_item, print_step
 from pipeline.llm import TokenUsage, client_from_config
 from pipeline.outputs import (
@@ -281,6 +286,38 @@ def _print_final_summary(
         print_item(console, "codeql db", package_dir / CODEQL_DB_SUBDIR)
 
 
+def _finalize_and_check_syntax(package_dir: Path) -> dict:
+    """Freeze the exported sources, then syntax-check every file once.
+
+    Runs after all agents have finished, so the result describes exactly what
+    CodeQL will read. Returns the summary stored in the manifest; per-file
+    messages go to reconstruction/syntax_report.json.
+    """
+    codeql_dir = package_dir / CODEQL_SUBDIR
+    finalize_codeql_sources(codeql_dir, console)
+    report = check_all_files(codeql_dir)
+    path = package_dir / "reconstruction" / "syntax_report.json"
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    summary = {
+        "status": report["status"],
+        "total_files": report["total_files"],
+        "unchecked_files": report["unchecked_files"],
+        "files_with_errors": report["files_with_errors"],
+        "header_error_count": len(report["header_errors"]),
+    }
+    print_step(console, "Syntax check")
+    print_item(console, "status", report["status"])
+    print_item(console, "files", f"{report['files_with_errors']}/{report['total_files']} with errors")
+    if report["header_errors"]:
+        print_item(console, "header errors", len(report["header_errors"]))
+    if report["unchecked_files"]:
+        detail = next(d["detail"] for d in report["details"] if d["detail"])
+        print_item(console, "not checked", f"{report['unchecked_files']} ({detail})")
+    print_item(console, "report", path)
+    return summary
+
+
 def _write_completeness_manifest(
     package_dir: Path,
     *,
@@ -290,6 +327,7 @@ def _write_completeness_manifest(
     codeql_ok: bool,
     codeql_database_created: bool | None = None,
     review_failures: list[str] | None = None,
+    syntax_check: dict | None = None,
 ) -> None:
     produced = sum(
         1
@@ -308,6 +346,7 @@ def _write_completeness_manifest(
             for addr, name, reason in skipped
         ],
         "agent_review_failures": list(review_failures or []),
+        "syntax_check": syntax_check or {"status": "not_run"},
         "codeql_database_created": created,
         "full_success": (
             produced == selected
@@ -413,6 +452,8 @@ def main() -> int:
         console.print("[red]STRICT INPUT FAILURE:[/red] partial Palimpsest output rejected")
         return 2
 
+    syntax_check = _finalize_and_check_syntax(package_dir)
+
     if not ablation.skip_codeql_build:
         codeql_created = create_codeql_database(
             package_dir=package_dir, codeql_exe=config.codeql_exe, console=console
@@ -431,6 +472,7 @@ def main() -> int:
         codeql_ok=codeql_ok,
         codeql_database_created=codeql_created,
         review_failures=review_failures,
+        syntax_check=syntax_check,
     )
 
     _print_final_summary(

@@ -93,43 +93,39 @@ def sync_codeql_filenames(codeql_dir: Path, console: Console) -> list[tuple[str,
     return renamed
 
 
-def _write_decls_header(codeql_dir: Path) -> int:
-    """Extract function signatures from all .c files and write forward declarations.
+def render_decls_header(codeql_dir: Path) -> tuple[str, int]:
+    """Build forward declarations from all .c files; returns (text, count).
 
     CodeQL --build-mode=none treats each .c as an independent translation unit.
     Without forward declarations for cross-file calls, CodeQL may silently drop
     call edges that are essential for data-flow tracking.
-
-    Must be called AFTER agent review completes, so that all FUN_ placeholders
-    have been resolved to semantic names.
     """
-    signatures: list[str] = []
-    seen: set[str] = set()
+    signatures: set[str] = set()
     for src_path in sorted(codeql_dir.glob("0x*.c")):
-        text = src_path.read_text(encoding="utf-8", errors="ignore")
-        parsed = parse_function_definition(text)
-        if parsed is None:
-            continue
-        sig = f"{parsed['return_type']} {parsed['name']}({', '.join(parsed['params'])})"
-        if sig not in seen:
-            seen.add(sig)
-            signatures.append(sig)
-
+        parsed = parse_function_definition(src_path.read_text(encoding="utf-8", errors="ignore"))
+        if parsed is not None:
+            signatures.add(
+                f"{parsed['return_type']} {parsed['name']}({', '.join(parsed['params'])})"
+            )
     if not signatures:
-        # Still write an empty marker so #include "recopilot_decls.h" resolves.
-        (codeql_dir / DECLS_HEADER_FILENAME).write_text(
-            "/* Auto-generated forward declarations (none parsed). */\n",
-            encoding="utf-8",
-        )
-        return 0
-
-    header = (
+        return "/* Auto-generated forward declarations (none parsed). */\n", 0
+    return (
         "/* Auto-generated forward declarations for cross-file CodeQL data-flow tracking. */\n"
         + "\n".join(f"{sig};" for sig in sorted(signatures))
         + "\n"
-    )
-    (codeql_dir / DECLS_HEADER_FILENAME).write_text(header, encoding="utf-8")
-    return len(signatures)
+    ), len(signatures)
+
+
+def _write_decls_header(codeql_dir: Path) -> int:
+    """Write the forward declarations header.
+
+    Must be called AFTER agent review completes, so that all FUN_ placeholders
+    have been resolved to semantic names. Always writes a file, so that
+    #include "recopilot_decls.h" resolves.
+    """
+    text, count = render_decls_header(codeql_dir)
+    (codeql_dir / DECLS_HEADER_FILENAME).write_text(text, encoding="utf-8")
+    return count
 
 
 def verify_decls_match_sources(codeql_dir: Path) -> list[str]:

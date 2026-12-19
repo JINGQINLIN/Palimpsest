@@ -10,6 +10,7 @@ from typing import Any
 import anthropic
 
 from config import PipelineConfig
+from pipeline.mistral import MistralTransport, is_mistral
 
 for _name in ("anthropic", "httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
@@ -84,7 +85,14 @@ class LLMClient:
         thinking_type: str = "",
         reasoning_effort: str = "",
     ) -> None:
-        self.client = anthropic.Anthropic(api_key=api_key, base_url=base_url, timeout=timeout)
+        http_client = (
+            anthropic.DefaultHttpxClient(transport=MistralTransport())
+            if is_mistral(base_url)
+            else None
+        )
+        self.client = anthropic.Anthropic(
+            api_key=api_key, base_url=base_url, timeout=timeout, http_client=http_client
+        )
         self.model = model
         # "enabled" | "disabled" | "" (omit → provider default)
         self.thinking_type = (thinking_type or "").strip().lower()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,7 +17,10 @@ class ReviewSession:
     registry: NamingRegistry | None = None       # None during pre-scan
     struct_registry: StructRegistry | None = None  # None during pre-scan
     changes: list[dict[str, Any]] = field(default_factory=list)
-    read_addrs: set[str] = field(default_factory=set)
+    # (agent, address) pairs whose current source the agent has already seen
+    _reads: set[tuple[str, str]] = field(default_factory=set)
+    # identifier (or "struct X") that a global rename removed -> its new name
+    _retired: dict[str, str] = field(default_factory=dict)
 
     # Multi-agent support
     # address -> name of the agent that owns edits to it ('' in single-agent mode)
@@ -97,6 +101,53 @@ class ReviewSession:
         with self._state_lock:
             if self._edit_lock.get(address) == agent:
                 del self._edit_lock[address]
+
+    def first_read(self, address: str) -> bool:
+        """Mark ``address`` as read; True if the calling agent must see the source.
+
+        Tracked per agent: each one has its own conversation, so source shown to
+        one agent is not visible to the others.
+        """
+        key = (self._current_agent(), address)
+        with self._state_lock:
+            if key in self._reads:
+                return False
+            self._reads.add(key)
+            return True
+
+    def source_changed(self, address: str) -> None:
+        """Let every agent read ``address`` again and have the graph re-parse it."""
+        self.graph.mark_changed(address)
+        with self._state_lock:
+            self._reads = {key for key in self._reads if key[1] != address}
+
+    def retire_name(self, old: str, new: str) -> None:
+        """Remember that a global rename replaced ``old`` with ``new``."""
+        with self._state_lock:
+            self._retired.pop(new, None)
+            self._retired[old] = new
+
+    def stale_names(self, code: str) -> str:
+        """Return an error message if ``code`` brings back a renamed identifier.
+
+        An agent may submit code written from source it read before another agent
+        renamed a symbol; accepting it would silently undo that rename.
+        """
+        with self._state_lock:
+            retired = dict(self._retired)
+        found = []
+        for old, new in retired.items():
+            if re.search(r"\b" + r"\s+".join(map(re.escape, old.split())) + r"\b", code):
+                while new in retired:
+                    new = retired[new]
+                found.append(f"{old} -> {new}")
+        if not found:
+            return ""
+        return (
+            "Rejected: the new code uses names that were renamed across the code set: "
+            + ", ".join(found)
+            + ". Use the new names (read_function shows the current source)."
+        )
 
     def node_or_error(self, address: str):
         node = self.graph.resolve(address)

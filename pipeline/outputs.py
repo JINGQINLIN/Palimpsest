@@ -30,7 +30,8 @@ def reset_core_outputs(package_dir: Path) -> None:
             shutil.rmtree(path)
     # A previous rejected run must not look current while the next run is in
     # progress.  The new manifest is written only after reconstruction ends.
-    (package_dir / "reconstruction" / "completeness_manifest.json").unlink(missing_ok=True)
+    for name in ("completeness_manifest.json", "syntax_report.json"):
+        (package_dir / "reconstruction" / name).unlink(missing_ok=True)
 
 
 def _normalize_c(text: str) -> str:

@@ -76,14 +76,66 @@ def load_raw_package(raw_dir: Path) -> dict[str, FunctionContext]:
     return contexts
 
 
-def filter_runtime_contexts(contexts: dict[str, FunctionContext]) -> dict[str, FunctionContext]:
-    def is_runtime_stub(name: str) -> bool:
-        return name == "_start" or name.startswith(("_INIT", "_FINI", "_DT_INIT", "_DT_FINI"))
+# PLT entries are jumps to imported library functions, not code of this binary.
+# When Ghidra does not mark one as a thunk, it decompiles it into a fake body.
+_PLT_NEIGHBOR_GAP = 32
+_SELF_LOOP_RE = re.compile(r"([0-9a-f]+): BRANCH\(\(ram, 0x([0-9a-f]+), \d+\)\)")
+_GOT_JUMP_RE = re.compile(r"CALLIND\(\((?:ram|unique), ")
+_GOT_JUMP_OPS = {"CALLIND", "INDIRECT", "COPY", "CAST", "RETURN"}
 
+
+def _is_self_loop_stub(ctx: FunctionContext) -> bool:
+    """``char *strcpy(...) { do {} while (true); }``: the jump went unresolved.
+
+    A real ``while (1);`` is one instruction jumping to itself; here the jump is
+    a later instruction going back to the entry.
+    """
+    match = _SELF_LOOP_RE.fullmatch(ctx.pcode.strip())
+    if not match:
+        return False
+    source, target = (int(value, 16) for value in match.groups())
+    return source != target == int(ctx.address, 16)
+
+
+def _is_got_jump(ctx: FunctionContext) -> bool:
+    """``int close(int fd) { return (*DAT_000141ec)(fd); }``"""
+    ops = re.findall(r"^[0-9a-f]+: (?:\([^)]*\) = )?(\w+)\(", ctx.pcode, re.MULTILINE)
+    return (
+        ops.count("CALLIND") == 1
+        and set(ops) <= _GOT_JUMP_OPS
+        and bool(_GOT_JUMP_RE.search(ctx.pcode))
+    )
+
+
+def find_import_stubs(contexts: dict[str, FunctionContext]) -> set[str]:
+    """Addresses of PLT stubs that were exported as ordinary functions.
+
+    Keeping them would spend LLM calls on fake bodies, and would give CodeQL a
+    wrong definition of library functions such as strcpy or system.
+    """
+    named = {a: c for a, c in contexts.items() if not c.ghidra_name.startswith("FUN_")}
+    stubs = {a for a, c in named.items() if _is_self_loop_stub(c)}
+    # Program code can look like a GOT jump too, so require a PLT neighbour.
+    plt = [int(a, 16) for a in stubs]
+    stubs |= {
+        a for a, c in named.items()
+        if _is_got_jump(c) and any(abs(int(a, 16) - p) <= _PLT_NEIGHBOR_GAP for p in plt)
+    }
+    return stubs
+
+
+def filter_runtime_contexts(contexts: dict[str, FunctionContext]) -> dict[str, FunctionContext]:
+    """Drop startup code and import stubs; the raw package on disk keeps them."""
+    def is_runtime_stub(name: str) -> bool:
+        return name in ("_start", "_init", "_fini") or name.startswith(
+            ("_INIT", "_FINI", "_DT_INIT", "_DT_FINI")
+        )
+
+    import_stubs = find_import_stubs(contexts)
     return {
         addr: ctx
         for addr, ctx in contexts.items()
-        if not is_runtime_stub(ctx.ghidra_name)
+        if addr not in import_stubs and not is_runtime_stub(ctx.ghidra_name)
     }
 
 

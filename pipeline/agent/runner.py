@@ -16,7 +16,6 @@ from pipeline.agent.catalog import FunctionCatalog
 from pipeline.agent.context import KICKOFF, build_system_blocks
 from pipeline.agent.graph import CallGraph
 from pipeline.agent.session import ReviewSession
-from pipeline.agent.syntax_utils import check_file
 from pipeline.agent.tools import build_tools, build_prescan_tool_set, build_specialist_tool_set
 from pipeline.console import print_item, print_step
 from pipeline.llm import AGENT_MAX_TOKENS, LLMClient, TokenUsage
@@ -573,13 +572,9 @@ def run_agent_review(
         console.print(f"  [red]agent review failed:[/red] {exc}")
         console.print_exception()
         failures.append(f"Review-Agent: {exc}")
+        # Struct renames made before the failure must still reach the header.
+        write_types_header(codeql_dir, struct_registry.get_all())
         return usage, failures
-
-    syntax_errs = sum(
-        len(check_file(codeql_dir, f.name))
-        for f in codeql_dir.glob("*.c")
-    )
-    print_item(console, "syntax errs", syntax_errs)
 
     write_types_header(codeql_dir, struct_registry.get_all())
 
