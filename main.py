@@ -31,6 +31,7 @@ from pipeline.paths import (
     CODEQL_DB_SUBDIR,
     CODEQL_SUBDIR,
     FUNCTIONS_SUBDIR,
+    GHIDRA_PROJECT_SUBDIR,
     OUTPUT_DIR,
     RAW_PACKAGE_SUBDIR,
     REGISTRY_SUBDIR,
@@ -43,6 +44,7 @@ from pipeline.stages.ghidra import (
     filter_runtime_contexts,
     load_ghidra_config,
     load_raw_package,
+    remove_old_project,
 )
 from pipeline.stages.reconstruct import run_reconstruction
 
@@ -120,12 +122,19 @@ def ensure_raw_package(
         print_item(console, "hint", "set GHIDRA_INSTALL_DIR in local_config.yaml")
         return False
 
+    project_dir = raw_dir.parent / GHIDRA_PROJECT_SUBDIR
+    try:
+        remove_old_project(project_dir)
+    except RuntimeError as exc:
+        console.print(f"[red]error:[/red] {exc}")
+        return False
     if raw_dir.is_dir():
         shutil.rmtree(raw_dir)
     rc = asyncio.run(
         fetch_raw_package(
             binary_path=binary,
             output_dir=raw_dir,
+            project_dir=project_dir,
             ghidra_dir=ghidra_dir,
             mcp_exe=mcp_exe,
             console=console,

@@ -197,7 +197,6 @@ def apply_registry_and_export_sources(
     codeql_dir.mkdir(parents=True)
     write_stub_header(codeql_dir)
     write_macros_header(codeql_dir, registry_entries)
-    write_globals_header(codeql_dir, registry_entries)
     structs = struct_registry.get_all()
     write_types_header(codeql_dir, structs)
 
@@ -209,7 +208,7 @@ def apply_registry_and_export_sources(
     print_item(console, "macros", macros_count)
     print_item(console, "globals", globals_count)
 
-    count = 0
+    exported: list[str] = []
     unresolved: dict[str, list[str]] = {}
     coherence_fallbacks: list[str] = []
 
@@ -254,9 +253,10 @@ def apply_registry_and_export_sources(
             unresolved[func_dir.name] = remaining
 
         copy_to_codeql_src(codeql_dir, addr_hex, named, codeql_names[addr_hex])
-        count += 1
+        exported.append(named)
 
-    print_item(console, "files", f"{count} C files")
+    write_globals_header(codeql_dir, registry_entries, "\n".join(exported))
+    print_item(console, "files", f"{len(exported)} C files")
     print_item(console, "output", codeql_dir)
     print_item(console, "symbols", len(export_map))
     if duplicate_bases:
@@ -271,7 +271,7 @@ def apply_registry_and_export_sources(
     _write_unresolved_symbols(package_dir, unresolved)
     # Always emit decls here so --skip-codeql-build packages remain CodeQL-ready.
     finalize_codeql_sources(codeql_dir, console)
-    return count
+    return len(exported)
 
 
 def create_codeql_database(*, package_dir: Path, codeql_exe: str, console: Console) -> bool:

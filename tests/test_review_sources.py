@@ -22,6 +22,7 @@ from pipeline.agent.tools._edit import build_edit_tools
 from pipeline.agent.tools._explore import build_explore_tools
 from pipeline.agent.tools._naming import build_naming_tools
 from pipeline.agent.tools._syntax import build_syntax_tools
+from pipeline.agent.tools._types import build_types_tools
 from pipeline.codeql.stubs import STUB_HEADER, write_stub_header
 from pipeline.registry import (
     NamingRegistry,
@@ -77,6 +78,7 @@ class SourceTestCase(unittest.TestCase):
             + build_explore_tools(self.session, graph, catalog, self.src)
             + build_naming_tools(self.session)
             + build_syntax_tools(self.session, self.src)
+            + build_types_tools(self.session, self.src)
         )
         self.tools = {tool.name: tool.func for tool in built}
 
@@ -163,6 +165,26 @@ class SyntaxUnavailableTests(SourceTestCase):
         self.assertEqual((report["status"], report["unchecked_files"]), ("unavailable", 2))
 
     @needs_compiler
+    @needs_compiler
+    def test_call_mismatches_are_found_without_becoming_syntax_errors(self) -> None:
+        self.assertIn("No signature mismatches", self.call("batch_check_signatures", '["FUN_00001000"]'))
+        body = """int g(char *text) {
+  strlen(5);
+  FUN_00001000(FUN_00001000(1) + FUN_00001000(text));
+  return FUN_00001000(g_mode,
+                      text);
+}
+"""
+        path = next(self.src.glob("0x00002000_*.c"))
+        path.write_text(INCLUDES + body, encoding="utf-8")
+        found = json.loads(self.call("batch_check_signatures", '["FUN_00001000", "nothing"]'))
+        self.assertEqual(found[0], {"callee": "nothing", "error": "function not found in graph"})
+        self.assertEqual([f["snippet"][:6] for f in found[1:]], ["FUN_00", "return"])
+        path.write_text(INCLUDES + body.replace(",\n                      text", ""), encoding="utf-8")
+        self.assertIn(": ok.", self.call("check_syntax", "0x2000"))
+        with UNAVAILABLE:
+            self.assertIn("unchecked", self.call("batch_check_signatures", '["FUN_00001000"]'))
+
     def test_timeout_is_reported_as_timeout(self) -> None:
         with patch.object(syntax_utils, "_compile", side_effect=subprocess.TimeoutExpired("gcc", 30)):
             result = syntax_utils.check_source("x.c", "int x;", {})

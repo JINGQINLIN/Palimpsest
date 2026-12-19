@@ -3,10 +3,19 @@ from __future__ import annotations
 import re
 
 
+_NON_CODE_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*', re.S
+)
+
+
+def strip_non_code(text: str) -> str:
+    """Blank out string literals, character literals and comments."""
+    return _NON_CODE_RE.sub(" ", text)
+
+
 def reconstruction_errors(original: str, candidate: str) -> list[str]:
     """Catch two concrete output regressions; this is not a C/ABI validator."""
-    non_code = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*', re.S)
-    before, after = (non_code.sub(" ", text) for text in (original, candidate))
+    before, after = (strip_non_code(text) for text in (original, candidate))
 
     def balanced(text: str) -> bool:
         stack: list[str] = []

@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 RAW_PACKAGE_SUBDIR = "raw"
+GHIDRA_PROJECT_SUBDIR = "ghidra"
 FUNCTIONS_SUBDIR = "reconstruction/functions"
 REGISTRY_SUBDIR = "reconstruction/registry"
 CODEQL_SUBDIR = "codeql/src"
@@ -11,6 +12,8 @@ CODEQL_DB_SUBDIR = "codeql/db"
 REPORTS_SUBDIR = "reports"
 OUTPUT_DIR = Path("output")
 CONTEXTS_DIR = Path("contexts")
+# Bundled libc headers; they are copied next to the exported sources.
+SYSROOT = Path(__file__).parent / "codeql" / "sysroot"
 STUB_HEADER_FILENAME = "recopilot_stubs.h"
 TYPES_HEADER_FILENAME = "recopilot_types.h"
 MACROS_HEADER_FILENAME = "recopilot_macros.h"

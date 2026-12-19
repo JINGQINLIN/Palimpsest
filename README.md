@@ -170,6 +170,7 @@ Here, `queries/exec_calls.ql` is a simple example query for locating `system()` 
 ```text
 output/<binary>/
   raw/<addr>.json                          Raw Ghidra-decompiled pseudocode for each function
+  ghidra/                                  Ghidra project of this run; rebuilt every time, so close it in Ghidra before re-running
   reconstruction/
     functions/0x<addr>/
       raw.c structured.c named.c naming_map.txt
@@ -424,6 +425,7 @@ $packs  = "codeql-queries 地址"
 ```text
 output/<binary>/
   raw/<addr>.json                          Ghidra 反编译函数原始伪代码
+  ghidra/                                  本次运行的 Ghidra 项目；每次重建，重跑前请先在 Ghidra 中关闭它
   reconstruction/
     functions/0x<addr>/
       raw.c structured.c named.c naming_map.txt

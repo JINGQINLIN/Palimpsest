@@ -27,11 +27,11 @@ from pipeline.paths import (
     GLOBALS_HEADER_FILENAME,
     MACROS_HEADER_FILENAME,
     STUB_HEADER_FILENAME,
+    SYSROOT,
     TYPES_HEADER_FILENAME,
 )
 from pipeline.registry.header import render_types_header
 
-SYSROOT = Path(__file__).resolve().parent.parent / "codeql" / "sysroot"
 _TIMEOUT_SECONDS = 30
 _SWEEP_WORKERS = 8
 _COMPILERS = ("gcc", "clang", "cc")
@@ -73,9 +73,24 @@ class SyntaxResult:
     detail: str = ""
 
 
-def _compile(command: tuple[str, ...], source: str) -> subprocess.CompletedProcess:
+# The call check wants the conversions that the syntax check ignores.
+_CALL_FLAGS = (
+    "-fsyntax-only",
+    "-std=gnu11",
+    "-Wno-error=int-conversion",
+    "-Wno-error=incompatible-pointer-types",
+)
+_CALL_RE = re.compile(
+    r"^(?P<file>.+?):(?P<line>\d+)(?::\d+)?: (?:warning|error): "
+    r"(?P<text>.*\b(?:arguments?|parameter)\b.*)$"
+)
+
+
+def _compile(
+    command: tuple[str, ...], source: str, flags: tuple[str, ...] = _FLAGS
+) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [*command, *_FLAGS, "-x", "c", "-"],
+        [*command, *flags, "-x", "c", "-"],
         input=source,
         capture_output=True,
         encoding="utf-8",
@@ -141,17 +156,45 @@ def _inline_headers(name: str, text: str, headers: dict[str, str], seen: set[str
     return "\n".join(out)
 
 
-def check_source(filename: str, text: str, headers: dict[str, str]) -> SyntaxResult:
-    """Check one function file given its text and a header snapshot."""
+def _diagnose(
+    filename: str, text: str, headers: dict[str, str], flags: tuple[str, ...]
+) -> subprocess.CompletedProcess | SyntaxResult:
+    """Compile one function file; a SyntaxResult says why it could not be checked."""
     command, reason = find_compiler()
     if command is None:
         return SyntaxResult("unavailable", detail=reason)
     try:
-        result = _compile(command, _inline_headers(filename, text, headers, set()) + "\n")
+        result = _compile(command, _inline_headers(filename, text, headers, set()) + "\n", flags)
     except subprocess.TimeoutExpired:
         return SyntaxResult("timeout", detail=f"compiler exceeded {_TIMEOUT_SECONDS}s")
     except OSError as exc:
         return SyntaxResult("unavailable", detail=f"compiler failed to run: {exc}")
+    for line in map(str.strip, result.stderr.splitlines()):
+        match = _ERROR_RE.match(line)
+        if match and match.group("fatal") and _MISSING_HEADER_RE.search(line):
+            return SyntaxResult("unavailable", detail=f"missing header: {line}")
+    return result
+
+
+def check_calls(
+    filename: str, text: str, headers: dict[str, str]
+) -> tuple[list[tuple[int, str]], str]:
+    """Return ((line, message) per argument mismatch, reason if not checked).
+
+    Mismatches are hints about types, not syntax errors.
+    """
+    result = _diagnose(filename, text, headers, _CALL_FLAGS)
+    if isinstance(result, SyntaxResult):
+        return [], result.detail
+    matches = map(_CALL_RE.match, result.stderr.splitlines())
+    return [(int(m["line"]), m["text"]) for m in matches if m and m["file"] == filename], ""
+
+
+def check_source(filename: str, text: str, headers: dict[str, str]) -> SyntaxResult:
+    """Check one function file given its text and a header snapshot."""
+    result = _diagnose(filename, text, headers, _FLAGS)
+    if isinstance(result, SyntaxResult):
+        return result
 
     own: list[str] = []
     shared: list[str] = []
@@ -159,8 +202,6 @@ def check_source(filename: str, text: str, headers: dict[str, str]) -> SyntaxRes
         match = _ERROR_RE.match(line)
         if not match:
             continue
-        if match.group("fatal") and _MISSING_HEADER_RE.search(line):
-            return SyntaxResult("unavailable", detail=f"missing header: {line}")
         (own if match.group("file") == filename else shared).append(line)
     if own or shared:
         return SyntaxResult("errors", tuple(own), tuple(shared))

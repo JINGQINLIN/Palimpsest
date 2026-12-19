@@ -89,6 +89,22 @@ typedef long clock_t;
 typedef int clockid_t;
 typedef long suseconds_t;
 typedef unsigned int useconds_t;
+
+/* glibc's internal spellings, which Ghidra prints. */
+typedef pid_t __pid_t;
+typedef uid_t __uid_t;
+typedef gid_t __gid_t;
+typedef mode_t __mode_t;
+typedef off_t __off_t;
+typedef off64_t __off64_t;
+typedef dev_t __dev_t;
+typedef ino_t __ino_t;
+typedef time_t __time_t;
+typedef clock_t __clock_t;
+typedef suseconds_t __suseconds_t;
+typedef useconds_t __useconds_t;
+typedef ssize_t __ssize_t;
+typedef long __fd_mask;
 typedef unsigned char u_char;
 typedef unsigned short u_short;
 typedef unsigned int u_int;
