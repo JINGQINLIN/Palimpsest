@@ -19,7 +19,8 @@ class ReviewSession:
     read_addrs: set[str] = field(default_factory=set)
 
     # Multi-agent support
-    _edit_lock: set[str] = field(default_factory=set)
+    # address -> name of the agent that owns edits to it ('' in single-agent mode)
+    _edit_lock: dict[str, str] = field(default_factory=dict)
     changes_by_agent: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # Per-thread agent name. threading.local ensures each specialist agent
     # running in the ThreadPoolExecutor has its own _agent_name, so concurrent
@@ -72,18 +73,30 @@ class ReviewSession:
     def acquire_edit(self, address: str) -> bool:
         """Try to acquire exclusive edit rights for a function.
 
-        Returns True if the lock was acquired, False if another agent
-        already edited this function.  Agents should skip locked functions.
+        Returns True if the calling agent now owns (or already owned) the
+        function, False if another agent owns it.  Ownership lasts for the
+        session, so the owner can keep refining its edit while other agents
+        skip the function.
 
-        The membership check and the ``add`` are performed atomically under
+        The ownership check and the claim are performed atomically under
         ``_state_lock``; without it, two agents can both observe the address
         as unlocked and both proceed to edit.
         """
+        agent = self._current_agent()
         with self._state_lock:
-            if address in self._edit_lock:
-                return False
-            self._edit_lock.add(address)
-            return True
+            return self._edit_lock.setdefault(address, agent) == agent
+
+    def owns_edit(self, address: str) -> bool:
+        """Return True if the calling agent already owns ``address``."""
+        with self._state_lock:
+            return self._edit_lock.get(address) == self._current_agent()
+
+    def release_edit(self, address: str) -> None:
+        """Give up ownership of a function the calling agent did not change."""
+        agent = self._current_agent()
+        with self._state_lock:
+            if self._edit_lock.get(address) == agent:
+                del self._edit_lock[address]
 
     def node_or_error(self, address: str):
         node = self.graph.resolve(address)

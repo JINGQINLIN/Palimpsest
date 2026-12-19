@@ -18,7 +18,7 @@ import re
 from datetime import datetime, timezone
 from typing import Optional
 
-from pipeline.registry.store import SqliteStore
+from pipeline.registry.store import SqliteStore, write_transaction
 
 VALID_KINDS = ("function", "global_var", "constant")
 PLACEHOLDER_RE = re.compile(r"\b(?:FUN|DAT|LAB|sub|byte|word|dword|qword)_[0-9a-fA-F]+\b")
@@ -49,6 +49,7 @@ class NamingRegistry(SqliteStore):
     );
     """
 
+    @write_transaction
     def update(
         self,
         *,
@@ -99,7 +100,6 @@ class NamingRegistry(SqliteStore):
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
-            self._conn.commit()
             return "inserted"
 
         if _symbol_compatible(existing, incoming_snapshot):
@@ -116,7 +116,6 @@ class NamingRegistry(SqliteStore):
                     symbol,
                 ),
             )
-            self._conn.commit()
             return "updated"
 
         # Conflict: keep the existing baseline, write incoming to conflicts_log
@@ -133,7 +132,6 @@ class NamingRegistry(SqliteStore):
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
-        self._conn.commit()
         return "conflict"
 
     def lookup(self, symbol: str) -> Optional[dict]:

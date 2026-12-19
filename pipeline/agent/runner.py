@@ -46,9 +46,11 @@ def _run_prescan_phase(
     struct_registry,
     llm: LLMClient,
     console: Console,
-) -> TokenUsage:
+) -> tuple[TokenUsage, list[str]]:
     """Phase 0: run a read-only agent that surveys the codebase and writes
     a structured catalog summary for downstream specialist agents.
+
+    Returns (usage, failures).
     """
     print_step(console, "4.0 Pre-Scan")
     usage = TokenUsage()
@@ -107,7 +109,7 @@ def _run_prescan_phase(
                         final_text = block.text.strip()
     except Exception as exc:
         console.print(f"  [yellow]pre-scan failed:[/yellow] {exc}")
-        return usage
+        return usage, [f"Pre-Scan: {exc}"]
 
     if summary_path.is_file():
         try:
@@ -120,7 +122,7 @@ def _run_prescan_phase(
         console.print("  [yellow]pre-scan did not produce a summary file[/yellow]")
 
     print_item(console, "pre-scan tokens", usage.format())
-    return usage
+    return usage, []
 
 
 def _run_specialist_agent(
@@ -302,8 +304,11 @@ def _run_multi_agent_phase(
     session: ReviewSession,
     llm: LLMClient,
     console: Console,
-) -> TokenUsage:
-    """Run 4 specialist agents concurrently under function-level locking."""
+) -> tuple[TokenUsage, list[str]]:
+    """Run 4 specialist agents concurrently under function-level locking.
+
+    Returns (usage, failures). One failed agent does not stop the others.
+    """
     print_step(console, "4.1 Specialist agents")
 
     _SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -312,6 +317,7 @@ def _run_multi_agent_phase(
         name: f"  {name:<15} starting…" for name, _, _ in _SPECIALIST_AGENTS
     }
     status_lock = threading.Lock()
+    failures: dict[str, str] = {}
     agent_running: dict[str, bool] = {
         name: True for name, _, _ in _SPECIALIST_AGENTS
     }
@@ -360,14 +366,15 @@ def _run_multi_agent_phase(
                         inp = getattr(block, "input", None)
                         with status_lock:
                             status_lines[agent_name] = f"  {agent_name:<15} {_brief(block.name, inp)}"
-        except Exception:
+        except Exception as exc:
             with status_lock:
-                status_lines[agent_name] = f"  {agent_name:<15} [red]failed[/red]"
+                failures[agent_name] = str(exc) or type(exc).__name__
             logging.getLogger("pipeline").warning("specialist %s failed", agent_name, exc_info=True)
         finally:
             agent_running[agent_name] = False
             with status_lock:
-                status_lines[agent_name] = f"  {agent_name:<15} [green]done[/green]"
+                state = "[red]failed[/red]" if agent_name in failures else "[green]done[/green]"
+                status_lines[agent_name] = f"  {agent_name:<15} {state}"
         return usage
 
     total_usage = TokenUsage()
@@ -380,7 +387,8 @@ def _run_multi_agent_phase(
             if agent_running[name]:
                 lines.append(f"[bold cyan]{frame}[/bold cyan] {status_lines[name]}")
             else:
-                lines.append(f"[green]✓[/green] {status_lines[name]}")
+                mark = "[red]✗[/red]" if name in failures else "[green]✓[/green]"
+                lines.append(f"{mark} {status_lines[name]}")
         return "\n".join(lines)
 
     class _LiveRenderable:
@@ -398,18 +406,20 @@ def _run_multi_agent_phase(
                 name = futures[f]
                 try:
                     total_usage.merge(f.result())
-                except Exception:
-                    pass
+                except Exception as exc:
+                    failures.setdefault(name, str(exc) or type(exc).__name__)
 
     for name, _, _ in _SPECIALIST_AGENTS:
         changes = len(session.changes_by_agent.get(name, []))
         if changes:
             print_item(console, f"  {name}", f"{changes} changes")
+        if name in failures:
+            console.print(f"  [red]{name} failed:[/red] {failures[name]}")
     lock_count = len(session._edit_lock)
     if lock_count:
         print_item(console, "functions edited", lock_count)
 
-    return total_usage
+    return total_usage, [f"{n}: {failures[n]}" for n in names_in_order if n in failures]
 
 
 def _write_review_log(
@@ -463,14 +473,20 @@ def run_agent_review(
     console: Console,
     enable_prescan: bool = False,
     enable_multi_agent: bool = False,
-) -> TokenUsage:
+) -> tuple[TokenUsage, list[str]]:
+    """Run the review stage.
+
+    Returns (usage, failures). A non-empty ``failures`` means some agent died
+    with an error, so the exported sources were not fully reviewed.
+    """
     print_step(console, "4. Agent review")
     usage = TokenUsage()
+    failures: list[str] = []
 
     codeql_dir = package_dir / CODEQL_SUBDIR
     if not codeql_dir.is_dir() or not any(codeql_dir.glob("0x*.c")):
         print_item(console, "status", "no codeql/src files; skip")
-        return usage
+        return usage, failures
 
     graph = CallGraph(codeql_dir)
     catalog = FunctionCatalog(graph, package_dir)
@@ -483,17 +499,17 @@ def run_agent_review(
 
     # ── Phase 0: Pre-Scan (optional) ─────────────────────────────────
     if enable_prescan:
-        usage.merge(
-            _run_prescan_phase(
-                package_dir=package_dir,
-                graph=graph,
-                catalog=catalog,
-                registry=registry,
-                struct_registry=struct_registry,
-                llm=llm,
-                console=console,
-            )
+        phase_usage, phase_failures = _run_prescan_phase(
+            package_dir=package_dir,
+            graph=graph,
+            catalog=catalog,
+            registry=registry,
+            struct_registry=struct_registry,
+            llm=llm,
+            console=console,
         )
+        usage.merge(phase_usage)
+        failures.extend(phase_failures)
 
     session = ReviewSession(
         graph=graph,
@@ -504,7 +520,11 @@ def run_agent_review(
 
     # ── Phase 1: Multi-Agent (optional) ──────────────────────────────
     if enable_multi_agent:
-        usage.merge(_run_multi_agent_phase(package_dir=package_dir, session=session, llm=llm, console=console))
+        phase_usage, phase_failures = _run_multi_agent_phase(
+            package_dir=package_dir, session=session, llm=llm, console=console
+        )
+        usage.merge(phase_usage)
+        failures.extend(phase_failures)
 
         write_types_header(codeql_dir, struct_registry.get_all())
         summary = f"multi-agent review: {len(session.changes)} changes across 4 agents"
@@ -514,7 +534,7 @@ def run_agent_review(
         print_item(console, "changes", str(len(session.changes)))
         print_item(console, "tokens", usage.format())
         print_item(console, "log", log_path)
-        return usage
+        return usage, failures
 
     system = build_system_blocks(graph, catalog, struct_registry)
     kickoff = KICKOFF + ("\n\n" + language_directive if language_directive else "")
@@ -552,7 +572,8 @@ def run_agent_review(
     except Exception as exc:
         console.print(f"  [red]agent review failed:[/red] {exc}")
         console.print_exception()
-        return usage
+        failures.append(f"Review-Agent: {exc}")
+        return usage, failures
 
     syntax_errs = sum(
         len(check_file(codeql_dir, f.name))
@@ -578,4 +599,4 @@ def run_agent_review(
     print_item(console, "log", log_path)
     if last_stop not in ("end_turn", "stop_sequence", None):
         print_item(console, "note", f"stopped at {last_stop}; review may be incomplete (raise _MAX_ITERATIONS)")
-    return usage
+    return usage, failures

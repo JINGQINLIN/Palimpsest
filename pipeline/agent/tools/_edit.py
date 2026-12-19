@@ -81,10 +81,14 @@ def build_edit_tools(
         node, err = session.node_or_error(address)
         if err:
             return err
+        already_owned = session.owns_edit(node.addr)
         if not session.acquire_edit(node.addr):
             return f"0x{node.addr} ({node.name}): locked by another agent — skip."
         text = node.path.read_text(encoding="utf-8", errors="ignore")
         count = text.count(old_str)
+        if count != 1 and not already_owned:
+            # Nothing was changed, so do not keep other agents out.
+            session.release_edit(node.addr)
         if count == 0:
             return "old_str not found; use read_function or get_call_sites to confirm text."
         if count > 1:

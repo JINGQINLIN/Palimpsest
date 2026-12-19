@@ -87,15 +87,24 @@ def ensure_raw_package(
     print_step(console, "1. Raw package")
     print_item(console, "binary", binary)
     print_item(console, "raw", raw_dir)
-    if raw_dir.is_dir():
-        shutil.rmtree(raw_dir)
 
+    # Validate inputs before deleting raw_dir: it may be the pinned package.
     if pin_raw_from is not None:
         pin = pin_raw_from.resolve()
+        target = raw_dir.resolve()
         if not pin.is_dir():
             console.print(f"[red]error:[/red] --pin-raw-from is not a directory: {pin}")
             return False
         print_item(console, "pin-raw-from", pin)
+        if pin == target:
+            return True  # already in place
+        if pin in target.parents or target in pin.parents:
+            console.print(
+                f"[red]error:[/red] --pin-raw-from and the output raw directory overlap: {pin}"
+            )
+            return False
+        if raw_dir.is_dir():
+            shutil.rmtree(raw_dir)
         shutil.copytree(pin, raw_dir)
         return True
 
@@ -106,6 +115,8 @@ def ensure_raw_package(
         print_item(console, "hint", "set GHIDRA_INSTALL_DIR in local_config.yaml")
         return False
 
+    if raw_dir.is_dir():
+        shutil.rmtree(raw_dir)
     rc = asyncio.run(
         fetch_raw_package(
             binary_path=binary,
@@ -171,8 +182,10 @@ def _run_pipeline_body(
     lang_directive: str,
     ablation,
     console: Console,
-) -> tuple[TokenUsage, list, list]:
+) -> tuple[TokenUsage, list, list, list[str]]:
+    """Returns (usage, failed, skipped, review_failures)."""
     total_usage = TokenUsage()
+    review_failures: list[str] = []
     failed: list[tuple[str, str]] = []
     skipped: list[tuple[str, str, str]] = []
 
@@ -203,7 +216,7 @@ def _run_pipeline_body(
     if failed or skipped or produced != len(contexts):
         write_registry_exports(package_dir, registry)
         write_skipped_log(package_dir, skipped)
-        return total_usage, failed, skipped
+        return total_usage, failed, skipped, review_failures
 
     write_registry_exports(package_dir, registry)
     write_skipped_log(package_dir, skipped)
@@ -216,22 +229,21 @@ def _run_pipeline_body(
     )
 
     if not ablation.skip_agent_review:
-        total_usage.merge(
-            run_agent_review(
-                package_dir=package_dir,
-                registry=registry,
-                struct_registry=struct_registry,
-                llm=llm,
-                language_directive=lang_directive,
-                console=console,
-                enable_prescan=getattr(ablation, "enable_prescan", False),
-                enable_multi_agent=getattr(ablation, "enable_multi_agent", False),
-            )
+        review_usage, review_failures = run_agent_review(
+            package_dir=package_dir,
+            registry=registry,
+            struct_registry=struct_registry,
+            llm=llm,
+            language_directive=lang_directive,
+            console=console,
+            enable_prescan=getattr(ablation, "enable_prescan", False),
+            enable_multi_agent=getattr(ablation, "enable_multi_agent", False),
         )
+        total_usage.merge(review_usage)
     else:
         print_item(console, "agent review", "[yellow]skipped[/yellow]")
 
-    return total_usage, failed, skipped
+    return total_usage, failed, skipped, review_failures
 
 
 def _print_final_summary(
@@ -277,6 +289,7 @@ def _write_completeness_manifest(
     skipped: list,
     codeql_ok: bool,
     codeql_database_created: bool | None = None,
+    review_failures: list[str] | None = None,
 ) -> None:
     produced = sum(
         1
@@ -294,8 +307,15 @@ def _write_completeness_manifest(
             {"address": addr, "name": name, "reason": reason}
             for addr, name, reason in skipped
         ],
+        "agent_review_failures": list(review_failures or []),
         "codeql_database_created": created,
-        "full_success": produced == selected and not failed and not skipped and codeql_ok,
+        "full_success": (
+            produced == selected
+            and not failed
+            and not skipped
+            and not review_failures
+            and codeql_ok
+        ),
     }
     path = package_dir / "reconstruction" / "completeness_manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -361,7 +381,7 @@ def main() -> int:
     _print_ablation_toggles(ablation)
 
     try:
-        total_usage, failed, skipped = _run_pipeline_body(
+        total_usage, failed, skipped, review_failures = _run_pipeline_body(
             binary_name=binary_name,
             package_dir=package_dir,
             contexts=contexts,
@@ -410,6 +430,7 @@ def main() -> int:
         skipped=skipped,
         codeql_ok=codeql_ok,
         codeql_database_created=codeql_created,
+        review_failures=review_failures,
     )
 
     _print_final_summary(
@@ -419,7 +440,14 @@ def main() -> int:
 
     if failed:
         return 2
-    return 0 if codeql_ok else 3
+    if not codeql_ok:
+        return 3
+    if review_failures:
+        console.print("[red]AGENT REVIEW FAILED:[/red] sources were exported but not fully reviewed")
+        for item in review_failures:
+            console.print(f"  [red]-[/red] {item}")
+        return 4
+    return 0
 
 
 if __name__ == "__main__":
