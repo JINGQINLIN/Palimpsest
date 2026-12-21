@@ -16,9 +16,9 @@ from rich.console import Console
 from config import AblationConfig
 from pipeline.c_source import reconstruction_errors
 from pipeline.console import make_progress, print_item, print_step
-from pipeline.llm import LLMClient, TokenUsage
-from pipeline.outputs import write_function_outputs
-from pipeline.paths import FUNCTIONS_SUBDIR
+from pipeline.llm import LLMClient, OutputLimitError, TokenUsage
+from pipeline.outputs import finished_functions, write_function_outputs
+from pipeline.paths import FUNCTIONS_SUBDIR, TRUNCATED_SUBDIR
 from pipeline.prompts import PromptManager
 from pipeline.registry import PLACEHOLDER_RE, NamingRegistry, StructRegistry
 from pipeline.registry.coherence import (
@@ -84,10 +84,13 @@ def process_function(
     pcode: str = "",
     access_evidence: str = "",
     ablation: AblationConfig | None = None,
+    usage: TokenUsage,
 ) -> ReconstructionArtifacts:
-    """Run structure + naming passes for one function."""
+    """Run structure + naming passes for one function.
+
+    ``usage`` is filled along the way, so a caller has it after a failure too.
+    """
     prompts = PromptManager()
-    usage = TokenUsage()
     abl = ablation or AblationConfig()
 
     # ── structure pass ────────────────────────────────────────────────
@@ -216,6 +219,7 @@ def reconstruct_function(
     language_directive: str = "",
     access_evidence: str = "",
     ablation: AblationConfig | None = None,
+    usage: TokenUsage,
 ) -> dict:
     """Reconstruct one function and write its outputs to disk."""
     known_symbols, unknown_symbols = prefetch(ctx.code, registry)
@@ -235,6 +239,7 @@ def reconstruct_function(
         pcode=ctx.pcode,
         access_evidence=access_evidence,
         ablation=ablation,
+        usage=usage,
     )
     if not artifacts.skipped:
         func_dir = package_dir / FUNCTIONS_SUBDIR / f"0x{ctx.address}"
@@ -257,6 +262,9 @@ def run_reconstruction(
     ablation: AblationConfig | None = None,
 ) -> tuple[TokenUsage, list[tuple[str, str]], list[tuple[str, str, str]]]:
     """Run reconstruction across all functions in leaf-first topo order.
+
+    Functions that already have their output are not run again; a fresh run
+    starts without any, a resumed one keeps them.
 
     Returns:
         (total_usage, failed, skipped) where failed is (addr, error) and
@@ -296,27 +304,41 @@ def run_reconstruction(
     # list.append() is not atomic across CPython's free-threaded paths and
     # can also be torn by GIL hand-off between the compare and the resize.
     state_lock = threading.Lock()
+    finished = finished_functions(package_dir) & contexts.keys()
+    if finished:
+        print_item(console, "resumed", f"{len(finished)} function(s) already done")
+    roomier_llm = llm.with_more_output()
+    hit_limit: set[str] = set()  # asking again with the same limit rarely helps
 
     def _process_one(addr_hex: str) -> tuple[bool, str]:
         """Process one function and return ``(success, error_message)``."""
         ctx = contexts[addr_hex]
+        usage = TokenUsage()
         try:
             artifacts = reconstruct_function(
                 binary_name=binary_name, package_dir=package_dir,
                 ctx=ctx, registry=registry, struct_registry=struct_registry,
-                llm=llm, structure_context=structure_context,
+                llm=roomier_llm if addr_hex in hit_limit else llm,
+                structure_context=structure_context,
                 naming_context=naming_context, language_directive=language_directive,
                 access_evidence=access_evidence_by_address.get(addr_hex, ""),
-                ablation=ablation,
+                ablation=ablation, usage=usage,
             )
-            with state_lock:
-                total_usage.merge(artifacts.usage)
             if artifacts.skipped:
                 raise ValueError(f"forbidden skip: {artifacts.skip_reason}")
             return True, ""
         except Exception as exc:
             console.print(f"  [red]failed[/red] 0x{addr_hex}: {exc}")
+            if isinstance(exc, OutputLimitError):
+                usage.merge(exc.usage)
+                hit_limit.add(addr_hex)
+                path = package_dir / TRUNCATED_SUBDIR / f"0x{addr_hex}.txt"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(exc.partial, encoding="utf-8")
             return False, str(exc)
+        finally:
+            with state_lock:
+                total_usage.merge(usage)
 
     steps = plan.walk()
     total = len(steps)
@@ -337,11 +359,13 @@ def run_reconstruction(
                 layer_addrs.append(steps[step_index][0])
                 step_index += 1
 
+            completed += sum(addr in finished for addr in layer_addrs)
+            layer_addrs = [addr for addr in layer_addrs if addr not in finished]
+            progress.update(task, completed=completed)
+            if not layer_addrs:
+                continue
             layer_workers = min(workers, len(layer_addrs))
-            if layer_addrs:
-                progress.update(task,
-                    description=f"{current_depth}  x{layer_workers}  starting...",
-                    completed=completed)
+            progress.update(task, description=f"{current_depth}  x{layer_workers}  starting...")
 
             # Run the layer concurrently once.
             done_lock = threading.Lock()

@@ -7,7 +7,7 @@ from pathlib import Path
 from anthropic import beta_tool
 
 from pipeline.agent.session import ReviewSession
-from pipeline.agent.syntax_utils import check_file
+from pipeline.agent.syntax_utils import check_source, load_headers
 
 
 def build_syntax_tools(session: ReviewSession, codeql_dir: Path) -> list:
@@ -23,7 +23,9 @@ def build_syntax_tools(session: ReviewSession, codeql_dir: Path) -> list:
                 Pass "all" to check every file touched by other agents.
 
         Returns:
-            JSON with passed count, failed count, and per-file error details.
+            JSON with passed, failed and unchecked counts, per-file error details,
+            and errors located in the shared generated headers. "unchecked" files
+            are neither passed nor failed: the checker could not run on them.
         """
         if not addresses_json or not addresses_json.strip():
             return "error: addresses_json is required (or use 'all')"
@@ -45,7 +47,12 @@ def build_syntax_tools(session: ReviewSession, codeql_dir: Path) -> list:
 
         passed = 0
         failed = 0
+        unchecked = 0
         errors_list: list[dict] = []
+        header_errors: dict[str, None] = {}
+        registry = session.struct_registry
+        with graph.source_lock:
+            headers = load_headers(codeql_dir, registry.get_all() if registry else None)
 
         for addr in targets:
             if not isinstance(addr, str):
@@ -56,7 +63,13 @@ def build_syntax_tools(session: ReviewSession, codeql_dir: Path) -> list:
                 failed += 1
                 continue
 
-            file_errors = check_file(codeql_dir, node.path.name)
+            checked = check_source(node.path.name, graph.read_source(node), headers)
+            header_errors.update(dict.fromkeys(checked.header_errors))
+            file_errors = checked.errors
+            if checked.status in ("timeout", "unavailable"):
+                unchecked += 1
+                errors_list.append({"address": f"0x{node.addr}", "unchecked": checked.detail})
+                continue
             if not file_errors:
                 passed += 1
             else:
@@ -70,7 +83,13 @@ def build_syntax_tools(session: ReviewSession, codeql_dir: Path) -> list:
                 })
             session.record_change({"tool": "batch_check_syntax", "address": f"0x{node.addr}"})
 
-        result = {"passed": passed, "failed": failed, "details": errors_list}
+        result = {
+            "passed": passed,
+            "failed": failed,
+            "unchecked": unchecked,
+            "header_errors": list(header_errors)[:10],
+            "details": errors_list,
+        }
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     return [batch_check_syntax]

@@ -93,43 +93,39 @@ def sync_codeql_filenames(codeql_dir: Path, console: Console) -> list[tuple[str,
     return renamed
 
 
-def _write_decls_header(codeql_dir: Path) -> int:
-    """Extract function signatures from all .c files and write forward declarations.
+def render_decls_header(codeql_dir: Path) -> tuple[str, int]:
+    """Build forward declarations from all .c files; returns (text, count).
 
     CodeQL --build-mode=none treats each .c as an independent translation unit.
     Without forward declarations for cross-file calls, CodeQL may silently drop
     call edges that are essential for data-flow tracking.
-
-    Must be called AFTER agent review completes, so that all FUN_ placeholders
-    have been resolved to semantic names.
     """
-    signatures: list[str] = []
-    seen: set[str] = set()
+    signatures: set[str] = set()
     for src_path in sorted(codeql_dir.glob("0x*.c")):
-        text = src_path.read_text(encoding="utf-8", errors="ignore")
-        parsed = parse_function_definition(text)
-        if parsed is None:
-            continue
-        sig = f"{parsed['return_type']} {parsed['name']}({', '.join(parsed['params'])})"
-        if sig not in seen:
-            seen.add(sig)
-            signatures.append(sig)
-
+        parsed = parse_function_definition(src_path.read_text(encoding="utf-8", errors="ignore"))
+        if parsed is not None:
+            signatures.add(
+                f"{parsed['return_type']} {parsed['name']}({', '.join(parsed['params'])})"
+            )
     if not signatures:
-        # Still write an empty marker so #include "recopilot_decls.h" resolves.
-        (codeql_dir / DECLS_HEADER_FILENAME).write_text(
-            "/* Auto-generated forward declarations (none parsed). */\n",
-            encoding="utf-8",
-        )
-        return 0
-
-    header = (
+        return "/* Auto-generated forward declarations (none parsed). */\n", 0
+    return (
         "/* Auto-generated forward declarations for cross-file CodeQL data-flow tracking. */\n"
         + "\n".join(f"{sig};" for sig in sorted(signatures))
         + "\n"
-    )
-    (codeql_dir / DECLS_HEADER_FILENAME).write_text(header, encoding="utf-8")
-    return len(signatures)
+    ), len(signatures)
+
+
+def _write_decls_header(codeql_dir: Path) -> int:
+    """Write the forward declarations header.
+
+    Must be called AFTER agent review completes, so that all FUN_ placeholders
+    have been resolved to semantic names. Always writes a file, so that
+    #include "recopilot_decls.h" resolves.
+    """
+    text, count = render_decls_header(codeql_dir)
+    (codeql_dir / DECLS_HEADER_FILENAME).write_text(text, encoding="utf-8")
+    return count
 
 
 def verify_decls_match_sources(codeql_dir: Path) -> list[str]:
@@ -201,7 +197,6 @@ def apply_registry_and_export_sources(
     codeql_dir.mkdir(parents=True)
     write_stub_header(codeql_dir)
     write_macros_header(codeql_dir, registry_entries)
-    write_globals_header(codeql_dir, registry_entries)
     structs = struct_registry.get_all()
     write_types_header(codeql_dir, structs)
 
@@ -213,7 +208,7 @@ def apply_registry_and_export_sources(
     print_item(console, "macros", macros_count)
     print_item(console, "globals", globals_count)
 
-    count = 0
+    exported: list[str] = []
     unresolved: dict[str, list[str]] = {}
     coherence_fallbacks: list[str] = []
 
@@ -258,9 +253,10 @@ def apply_registry_and_export_sources(
             unresolved[func_dir.name] = remaining
 
         copy_to_codeql_src(codeql_dir, addr_hex, named, codeql_names[addr_hex])
-        count += 1
+        exported.append(named)
 
-    print_item(console, "files", f"{count} C files")
+    write_globals_header(codeql_dir, registry_entries, "\n".join(exported))
+    print_item(console, "files", f"{len(exported)} C files")
     print_item(console, "output", codeql_dir)
     print_item(console, "symbols", len(export_map))
     if duplicate_bases:
@@ -275,7 +271,7 @@ def apply_registry_and_export_sources(
     _write_unresolved_symbols(package_dir, unresolved)
     # Always emit decls here so --skip-codeql-build packages remain CodeQL-ready.
     finalize_codeql_sources(codeql_dir, console)
-    return count
+    return len(exported)
 
 
 def create_codeql_database(*, package_dir: Path, codeql_exe: str, console: Console) -> bool:

@@ -99,10 +99,10 @@ def build_explore_tools(
         node, err = session.node_or_error(address)
         if err:
             return err
-        if node.addr in session.read_addrs:
-            return f"Already read 0x{node.addr} ({node.name}) above; refer to it there."
-        session.read_addrs.add(node.addr)
-        return node.path.read_text(encoding="utf-8", errors="ignore")
+        with graph.source_lock:
+            if not session.first_read(node.addr):
+                return f"Already read 0x{node.addr} ({node.name}) above; refer to it there."
+            return graph.read_source(node)
 
     @beta_tool
     def get_callers(address: str = "") -> str:

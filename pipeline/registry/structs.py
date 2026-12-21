@@ -22,7 +22,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from pipeline.registry.store import SqliteStore
+from pipeline.registry.store import SqliteStore, write_transaction
 
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 _OFFSET_FIELD_RE = re.compile(r"field_(?:0[xX])?([0-9A-Fa-f]+)$")
@@ -201,6 +201,7 @@ class StructRegistry(SqliteStore):
     );
     """
 
+    @write_transaction
     def update(
         self,
         *,
@@ -248,7 +249,6 @@ class StructRegistry(SqliteStore):
                     datetime.now(timezone.utc).isoformat(),
                 ),
             )
-            self._conn.commit()
             return "inserted"
 
         existing_fields = existing.get("fields", [])
@@ -269,7 +269,6 @@ class StructRegistry(SqliteStore):
                     name,
                 ),
             )
-            self._conn.commit()
             return "updated"
 
         if _mergeable_fields(existing_fields, clean):
@@ -299,7 +298,6 @@ class StructRegistry(SqliteStore):
                     name,
                 ),
             )
-            self._conn.commit()
             return "merged"
 
         # Conflict: keep the existing baseline, write incoming to conflicts_log
@@ -316,7 +314,6 @@ class StructRegistry(SqliteStore):
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
-        self._conn.commit()
         return "conflict"
 
     def lookup(self, name: str) -> Optional[dict]:

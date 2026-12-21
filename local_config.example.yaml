@@ -2,6 +2,9 @@
 # local_config.yaml is ignored by git.
 
 # Anthropic-compatible endpoint used by the LLM reconstruction passes.
+# Mistral also works: ANTHROPIC_BASE_URL "https://api.mistral.ai/v1" with a Mistral
+# key and model (requests are translated; see pipeline/mistral.py). mistral-5-flash
+# always reasons, so it needs THINKING.type: enabled.
 ANTHROPIC_API_KEY: "PUT-YOUR-API-KEY-HERE"
 ANTHROPIC_BASE_URL: "https://open.bigmodel.cn/api/anthropic"
 RECONSTRUCTION_MODEL: "glm-5.2"

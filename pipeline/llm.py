@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import random
 import time
@@ -10,6 +11,7 @@ from typing import Any
 import anthropic
 
 from config import PipelineConfig
+from pipeline.mistral import MistralTransport, is_mistral
 
 for _name in ("anthropic", "httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
@@ -74,6 +76,18 @@ class TokenUsage:
         return " | ".join(parts)
 
 
+class OutputLimitError(RuntimeError):
+    """The answer did not fit into max_tokens; thinking counts towards it."""
+
+    def __init__(self, limit: int, thinking: str, answer: str, usage: TokenUsage) -> None:
+        super().__init__(
+            f"LLM output hit the limit of {limit} tokens "
+            f"({len(thinking)} characters of thinking, {len(answer)} of answer)"
+        )
+        self.partial = f"=== thinking ===\n{thinking}\n=== answer ===\n{answer}\n"
+        self.usage = usage
+
+
 class LLMClient:
     def __init__(
         self,
@@ -84,11 +98,25 @@ class LLMClient:
         thinking_type: str = "",
         reasoning_effort: str = "",
     ) -> None:
-        self.client = anthropic.Anthropic(api_key=api_key, base_url=base_url, timeout=timeout)
+        http_client = (
+            anthropic.DefaultHttpxClient(transport=MistralTransport())
+            if is_mistral(base_url)
+            else None
+        )
+        self.client = anthropic.Anthropic(
+            api_key=api_key, base_url=base_url, timeout=timeout, http_client=http_client
+        )
         self.model = model
         # "enabled" | "disabled" | "" (omit → provider default)
         self.thinking_type = (thinking_type or "").strip().lower()
         self.reasoning_effort = (reasoning_effort or "").strip().lower()
+        self.output_scale = 1
+
+    def with_more_output(self) -> "LLMClient":
+        """The same client with twice the output limit for ``complete``."""
+        client = copy.copy(self)
+        client.output_scale = self.output_scale * 2
+        return client
 
     def _with_transient_retries(self, operation: str, fn: Callable[[], Any]) -> Any:
         """Run one provider call with short retries for transport failures only."""
@@ -141,6 +169,7 @@ class LLMClient:
         *,
         thinking_type: str | None = None,
     ) -> tuple[str, TokenUsage]:
+        max_tokens *= self.output_scale
         msg = self._with_transient_retries(
             "complete",
             lambda: self.client.messages.create(
@@ -151,7 +180,12 @@ class LLMClient:
             ),
         )
         text = "".join(block.text for block in msg.content if hasattr(block, "text"))
+        usage = TokenUsage()
+        usage.add_anthropic(getattr(msg, "usage", None))
         stop_reason = getattr(msg, "stop_reason", None)
+        if stop_reason == "max_tokens":
+            thinking = "".join(b.thinking for b in msg.content if hasattr(b, "thinking"))
+            raise OutputLimitError(max_tokens, thinking, text, usage)
         if stop_reason != "end_turn":
             raise RuntimeError(
                 f"LLM stopped before a complete answer (stop_reason={stop_reason or 'unknown'})"
@@ -160,8 +194,6 @@ class LLMClient:
             logging.getLogger("pipeline").warning(
                 "LLM complete() returned empty text (prompt head: %r)", prompt[:80]
             )
-        usage = TokenUsage()
-        usage.add_anthropic(getattr(msg, "usage", None))
         return text, usage
 
     def run_agent(

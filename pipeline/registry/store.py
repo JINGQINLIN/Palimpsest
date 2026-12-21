@@ -21,7 +21,32 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
+
+
+def write_transaction(method: Callable) -> Callable:
+    """Run a store method as one atomic read-modify-write transaction.
+
+    ``BEGIN IMMEDIATE`` takes SQLite's write lock before the method reads, so a
+    concurrent writer cannot change the row between the lookup and the write.
+    Commits on return and rolls back on error; the method must not commit.
+    """
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        conn = self._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = method(self, *args, **kwargs)
+            conn.commit()
+            return result
+        except BaseException:
+            conn.rollback()
+            raise
+
+    return wrapper
 
 
 class SqliteStore:

@@ -80,6 +80,14 @@ Example:
 python main.py .\samples\udhcpd_dir895.bin
 ```
 
+If reconstruction stops early (a function still fails after the retries, or you
+interrupt it), continue with the same command plus `--resume`. Finished functions
+are kept and only the rest is run. Keep the model and settings the same.
+
+```bash
+python main.py .\samples\udhcpd_dir895.bin --resume
+```
+
 ## Example Output
 
 ```text
@@ -170,6 +178,7 @@ Here, `queries/exec_calls.ql` is a simple example query for locating `system()` 
 ```text
 output/<binary>/
   raw/<addr>.json                          Raw Ghidra-decompiled pseudocode for each function
+  ghidra/                                  Ghidra project of this run; rebuilt every time, so close it in Ghidra before re-running
   reconstruction/
     functions/0x<addr>/
       raw.c structured.c named.c naming_map.txt
@@ -178,6 +187,7 @@ output/<binary>/
       struct_registry.sqlite3              Cross-function structure layout table
       unresolved_symbols.txt               Placeholders still unresolved after the first two recovery layers
     agent_review.json                      Change records and summary from Agent review
+    syntax_report.json                     Final syntax check of every exported C file
   codeql/
     src/
       recopilot_stubs.h                    Header file for Ghidra pseudo-types, macros, and common API declarations
@@ -199,6 +209,7 @@ pipeline/
   console.py                  Rich console output
   paths.py                    Output path constants and resolution
   llm.py                      LLM client and token accounting
+  mistral.py                  Anthropic-to-Mistral protocol translation
   outputs.py                  Disk output utilities
   prompts/
     manager.py                Jinja2 environment and template loader
@@ -233,7 +244,7 @@ pipeline/
     session.py                Review session state
     context.py                System prompt assembly
     graph.py                  Static call graph from source
-    syntax_utils.py           Clang-based syntax validation helpers
+    syntax_utils.py           Syntax checks (gcc/clang, bundled libc headers as fallback)
     tools/                    Agent tools split by review phase
       _dispatch.py _edit.py _explore.py _naming.py _prescan.py _shared.py _syntax.py _types.py
     playbook.md               Review methodology and constraints
@@ -249,8 +260,7 @@ scripts/
 queries/                      Example CodeQL queries (exec_calls, net_to_exec, packet_to_exec, taint_auth_check, test_flow)
 contexts/                     RAG domain priors, such as dhcp_server.yaml, injected into prompts
 samples/                      Example firmware samples
-test_access_evidence.py       Regression test: struct access evidence
-test_struct_registry.py       Regression test: StructRegistry
+tests/                        Regression tests (run: python -m unittest)
 ```
 
 ## License
@@ -331,6 +341,13 @@ python main.py 固件路径
 
 ```bash
 python main.py .\samples\udhcpd_dir895.bin
+```
+
+如果重建中途停止（某个函数重试后仍然失败，或手动中断），用同样的命令加上
+`--resume` 继续：已完成的函数会保留，只运行剩下的部分。模型和设置请保持不变。
+
+```bash
+python main.py .\samples\udhcpd_dir895.bin --resume
 ```
 
 ## 输出示例
@@ -423,6 +440,7 @@ $packs  = "codeql-queries 地址"
 ```text
 output/<binary>/
   raw/<addr>.json                          Ghidra 反编译函数原始伪代码
+  ghidra/                                  本次运行的 Ghidra 项目；每次重建，重跑前请先在 Ghidra 中关闭它
   reconstruction/
     functions/0x<addr>/
       raw.c structured.c named.c naming_map.txt
@@ -431,6 +449,7 @@ output/<binary>/
       struct_registry.sqlite3              跨函数结构体布局表
       unresolved_symbols.txt               前两层还原仍未解析的占位符
     agent_review.json                      Agent review 的修改记录与总结
+    syntax_report.json                     所有导出 C 文件的最终语法检查结果
   codeql/
     src/
       recopilot_stubs.h                    Ghidra 伪类型 / 宏 / 常见 API 声明头文件
@@ -452,6 +471,7 @@ pipeline/
   console.py                  rich 控制台输出
   paths.py                    输出路径常量与解析
   llm.py                      LLM client 与 token 统计
+  mistral.py                  Anthropic 到 Mistral 的协议转换
   outputs.py                  磁盘写入
   prompts/
     manager.py                Jinja2 环境与模板加载器
@@ -486,7 +506,7 @@ pipeline/
     session.py                Review 会话状态
     context.py                系统提示组装
     graph.py                  从源码构建静态调用图
-    syntax_utils.py           基于 clang 的语法校验辅助
+    syntax_utils.py           语法检查（gcc/clang，缺少 Linux 头文件时使用内置声明）
     tools/                    按 review 阶段拆分的 agent 工具
       _dispatch.py _edit.py _explore.py _naming.py _prescan.py _shared.py _syntax.py _types.py
     playbook.md               审查方法论与约束
@@ -502,8 +522,7 @@ scripts/
 queries/                      CodeQL 查询示例（exec_calls / net_to_exec / packet_to_exec / taint_auth_check / test_flow）
 contexts/                     RAG 领域先验,如 dhcp_server.yaml，会被注入到 prompt 中
 samples/                      示例固件
-test_access_evidence.py       回归测试：结构体访问证据
-test_struct_registry.py       回归测试：StructRegistry
+tests/                        回归测试（运行：python -m unittest）
 ```
 
 ## License

@@ -7,8 +7,8 @@ agents.  Do NOT modify code — only observe, classify, and report.
 
 Produce a structured catalog summary (`catalog_summary.json`) covering all
 9 sections below.  Call `generate_catalog_summary(sections_json)` to persist
-your analysis.  You may call it incrementally (one section at a time) or in
-a single final call.
+your analysis.  Call it as soon as a section is done, not once at the end: your
+turns are limited, and only saved sections reach the other agents.
 
 ## Workflow
 
@@ -28,7 +28,7 @@ a single final call.
    the authoritative hotspot list. You may add brief qualitative notes, but
    do NOT invent counts — the tool owns the numbers. Do NOT fix noise here.
 9. Write `dependency_map` as depth layers.
-10. Call `generate_catalog_summary` (merges your sections and re-attaches the
+10. Call `generate_catalog_summary` for what is not saved yet (merges your sections and re-attaches the
     rule noise scan automatically).
 
 ## Rules

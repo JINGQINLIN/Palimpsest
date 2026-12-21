@@ -3,10 +3,47 @@ from __future__ import annotations
 import re
 
 
+_NON_CODE_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*', re.S
+)
+
+
+_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+_C_KEYWORDS = frozenset(
+    "auto break case char const continue default do double else enum extern float for goto if "
+    "inline int long register restrict return short signed sizeof static struct switch typedef "
+    "union unsigned void volatile while _Bool _Complex _Imaginary _Atomic _Alignas _Alignof "
+    "_Generic _Noreturn _Static_assert _Thread_local".split()
+)
+# CONCAT44, SUB84, ...: notation of the decompiler, not calls in the binary.
+_PCODE_HELPER_RE = re.compile(r"[A-Z]+\d+")
+
+
+def strip_non_code(text: str) -> str:
+    """Blank out string literals, character literals and comments."""
+    return _NON_CODE_RE.sub(" ", text)
+
+
+def removed_content(before: str, after: str) -> list[str]:
+    """String literals and callees of ``before`` that ``after`` no longer has.
+
+    Both come from the binary, so no equivalent rewrite loses one. Kinds are
+    compared, not counts: merging duplicated branches is fine.
+    """
+    def content(text: str) -> set[str]:
+        text = re.sub(r"(?m)^\s*#.*$", "", text)
+        tokens = (match[0] for match in _NON_CODE_RE.finditer(text))
+        strings = {token for token in tokens if token.startswith('"')}
+        callees = set(_CALL_RE.findall(strip_non_code(text))) - _C_KEYWORDS
+        return strings | {name for name in callees if not _PCODE_HELPER_RE.fullmatch(name)}
+
+    # The definition looks like a call; renaming it is checked elsewhere.
+    return sorted(content(before) - content(after) - {first_function_name(before)})
+
+
 def reconstruction_errors(original: str, candidate: str) -> list[str]:
     """Catch two concrete output regressions; this is not a C/ABI validator."""
-    non_code = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*', re.S)
-    before, after = (non_code.sub(" ", text) for text in (original, candidate))
+    before, after = (strip_non_code(text) for text in (original, candidate))
 
     def balanced(text: str) -> bool:
         stack: list[str] = []
@@ -95,7 +132,6 @@ def apply_local_renames(code: str, naming_map: str) -> tuple[str, str]:
         clean, re.M,
     ))
     occupied = set(re.findall(r"\b[A-Za-z_]\w*\b", clean))
-    reserved = set("auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool _Complex _Imaginary _Atomic _Alignas _Alignof _Generic _Noreturn _Static_assert _Thread_local".split())
     renames: dict[str, str] = {}
     log: list[str] = []
     for line in naming_map.splitlines():
@@ -103,7 +139,7 @@ def apply_local_renames(code: str, naming_map: str) -> tuple[str, str]:
         if not match:
             continue
         old, new = match.groups()
-        if old not in declared or new in reserved or (new in occupied and new != old) or new in renames.values() or old in renames:
+        if old not in declared or new in _C_KEYWORDS or (new in occupied and new != old) or new in renames.values() or old in renames:
             log.append(f"# skipped unsupported or colliding rename: {old} -> {new}")
             continue
         renames[old] = new

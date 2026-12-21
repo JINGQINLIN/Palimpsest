@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from pathlib import Path
 
+from pipeline.c_source import strip_non_code
 from pipeline.paths import (
     GLOBALS_HEADER_FILENAME,
     MACROS_HEADER_FILENAME,
     STUB_HEADER_FILENAME,
+    SYSROOT,
     TYPES_HEADER_FILENAME,
 )
 
@@ -105,6 +108,8 @@ def _render_struct(name: str, entry: dict) -> str:
     return "\n".join(lines)
 
 
+# Library structs that Ghidra may name. Only used for the typedefs: whether a
+# struct already has a definition is read from the headers themselves.
 STANDARD_LIB_STRUCTS: frozenset[str] = frozenset({
     # <sys/stat.h>
     "stat", "stat64", "statvfs", "statvfs64",
@@ -154,6 +159,19 @@ STANDARD_LIB_STRUCTS: frozenset[str] = frozenset({
     "sched_param",
 })
 
+# Names that the C library also uses for a function, a variable or a typedef.
+_NOT_TAG_ONLY = frozenset({
+    "stat", "stat64", "statvfs", "statvfs64", "sigaction", "flock", "timezone",
+    "fd_set", "siginfo_t", "sigevent_t",
+})
+
+
+@lru_cache(maxsize=1)
+def _header_structs() -> frozenset[str]:
+    """Names of the structs that the bundled library headers define."""
+    text = "\n".join(path.read_text(encoding="utf-8") for path in SYSROOT.rglob("*.h"))
+    return frozenset(re.findall(r"\bstruct\s+(\w+)\s*\{", strip_non_code(text)))
+
 
 def render_types_header(structs: dict[str, dict]) -> str:
     body = [
@@ -164,16 +182,19 @@ def render_types_header(structs: dict[str, dict]) -> str:
         f'#include "{MACROS_HEADER_FILENAME}"',
         "",
         "/* Auto-generated from StructRegistry; offset-anchored, padding reproduces the layout. */",
-        "/* Structs sharing a name with standard-library structs are skipped here;",
-        "   their definitions come from the #include'd standard headers in stubs.h. */",
+        "/* Structs that the library headers included by stubs.h define are skipped here. */",
         "",
     ]
+    body.append("/* Ghidra writes library structs without the struct keyword. */")
+    body += [f"typedef struct {n} {n};" for n in sorted(STANDARD_LIB_STRUCTS - _NOT_TAG_ONLY)]
+    body.append("")
+    provided = _header_structs()
     if not structs:
         body.append("/* (no reconstructed structs yet) */")
     else:
-        skipped = [name for name in sorted(structs) if name in STANDARD_LIB_STRUCTS]
+        skipped = [name for name in sorted(structs) if name in provided]
         for name in sorted(structs):
-            if name in STANDARD_LIB_STRUCTS:
+            if name in provided:
                 continue
             body.append(f"struct {name};")
         if skipped:
@@ -185,7 +206,7 @@ def render_types_header(structs: dict[str, dict]) -> str:
             )
         body.append("")
         for name in _topo_order(structs):
-            if name in STANDARD_LIB_STRUCTS:
+            if name in provided:
                 continue
             body.append(_render_struct(name, structs[name]))
             body.append("")
@@ -230,24 +251,45 @@ def write_macros_header(codeql_dir: Path, entries: dict[str, dict]) -> Path:
     return _write_header(codeql_dir, MACROS_HEADER_FILENAME, render_macros_header(entries))
 
 
-def render_globals_header(entries: dict[str, dict]) -> str:
+# Ghidra labels unnamed data <prefix>_<address>; these prefixes label code.
+_DATA_LABEL_RE = re.compile(
+    r"\b(?!(?:thunk_)?FUN_|LAB_|SUB_|switchD_|caseD_)\w+_[0-9a-f]{8}\b(?!\s*\()"
+)
+
+
+def _type_from_use(name: str, code: str) -> str:
+    """Type that lets the uses of a global parse when nothing better is known."""
+    if re.search(rf"\(\*{name}\)\s*\(", code):
+        return "code *"
+    if re.search(rf"\*{name}\b|\b{name}\[", code):
+        return "undefined4 *"
+    return "uint32_t"
+
+
+def render_globals_header(entries: dict[str, dict], code: str = "") -> str:
+    """Declare the registered globals and every data label left in ``code``."""
+    macros = {e["canonical_name"] for e in entries.values() if e["kind"] == "constant" and e.get("value")}
+    types = {
+        e["canonical_name"]: e.get("inferred_type") or ""
+        for e in entries.values()
+        if e["kind"] != "function" and e["canonical_name"] not in macros
+    }
+    for label in _DATA_LABEL_RE.findall(strip_non_code(code)):
+        types.setdefault(label, "")
+
     body = ["#ifndef RECOPILOT_GLOBALS_H", "#define RECOPILOT_GLOBALS_H", ""]
-    globals_ = sorted(
-        (e for e in entries.values() if e["kind"] == "global_var"),
-        key=lambda e: e["canonical_name"],
-    )
-    if not globals_:
+    if not types:
         body.append("/* No globals reconstructed yet. */")
     else:
-        body.append("/* Auto-generated from NamingRegistry (kind=global_var). */")
+        body.append("/* Auto-generated from NamingRegistry and leftover Ghidra data labels. */")
         body.append("")
-        for entry in globals_:
-            type_str = entry.get("inferred_type") or "uint32_t"
-            trailer = "" if entry.get("inferred_type") else "  /* type unknown */"
-            body.append(f"extern {type_str} {entry['canonical_name']};{trailer}")
+        for name, type_str in sorted(types.items()):
+            trailer = "" if type_str else "  /* type unknown */"
+            decl = _field_decl(type_str or _type_from_use(name, code), name)
+            body.append(f"extern {decl};{trailer}")
     body += ["", "#endif /* RECOPILOT_GLOBALS_H */", ""]
     return "\n".join(body)
 
 
-def write_globals_header(codeql_dir: Path, entries: dict[str, dict]) -> Path:
-    return _write_header(codeql_dir, GLOBALS_HEADER_FILENAME, render_globals_header(entries))
+def write_globals_header(codeql_dir: Path, entries: dict[str, dict], code: str = "") -> Path:
+    return _write_header(codeql_dir, GLOBALS_HEADER_FILENAME, render_globals_header(entries, code))

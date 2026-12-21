@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,10 +17,14 @@ class ReviewSession:
     registry: NamingRegistry | None = None       # None during pre-scan
     struct_registry: StructRegistry | None = None  # None during pre-scan
     changes: list[dict[str, Any]] = field(default_factory=list)
-    read_addrs: set[str] = field(default_factory=set)
+    # (agent, address) pairs whose current source the agent has already seen
+    _reads: set[tuple[str, str]] = field(default_factory=set)
+    # identifier (or "struct X") that a global rename removed -> its new name
+    _retired: dict[str, str] = field(default_factory=dict)
 
     # Multi-agent support
-    _edit_lock: set[str] = field(default_factory=set)
+    # address -> name of the agent that owns edits to it ('' in single-agent mode)
+    _edit_lock: dict[str, str] = field(default_factory=dict)
     changes_by_agent: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     # Per-thread agent name. threading.local ensures each specialist agent
     # running in the ThreadPoolExecutor has its own _agent_name, so concurrent
@@ -72,18 +77,77 @@ class ReviewSession:
     def acquire_edit(self, address: str) -> bool:
         """Try to acquire exclusive edit rights for a function.
 
-        Returns True if the lock was acquired, False if another agent
-        already edited this function.  Agents should skip locked functions.
+        Returns True if the calling agent now owns (or already owned) the
+        function, False if another agent owns it.  Ownership lasts for the
+        session, so the owner can keep refining its edit while other agents
+        skip the function.
 
-        The membership check and the ``add`` are performed atomically under
+        The ownership check and the claim are performed atomically under
         ``_state_lock``; without it, two agents can both observe the address
         as unlocked and both proceed to edit.
         """
+        agent = self._current_agent()
         with self._state_lock:
-            if address in self._edit_lock:
+            return self._edit_lock.setdefault(address, agent) == agent
+
+    def owns_edit(self, address: str) -> bool:
+        """Return True if the calling agent already owns ``address``."""
+        with self._state_lock:
+            return self._edit_lock.get(address) == self._current_agent()
+
+    def release_edit(self, address: str) -> None:
+        """Give up ownership of a function the calling agent did not change."""
+        agent = self._current_agent()
+        with self._state_lock:
+            if self._edit_lock.get(address) == agent:
+                del self._edit_lock[address]
+
+    def first_read(self, address: str) -> bool:
+        """Mark ``address`` as read; True if the calling agent must see the source.
+
+        Tracked per agent: each one has its own conversation, so source shown to
+        one agent is not visible to the others.
+        """
+        key = (self._current_agent(), address)
+        with self._state_lock:
+            if key in self._reads:
                 return False
-            self._edit_lock.add(address)
+            self._reads.add(key)
             return True
+
+    def source_changed(self, address: str) -> None:
+        """Let every agent read ``address`` again and have the graph re-parse it."""
+        self.graph.mark_changed(address)
+        with self._state_lock:
+            self._reads = {key for key in self._reads if key[1] != address}
+
+    def retire_name(self, old: str, new: str) -> None:
+        """Remember that a global rename replaced ``old`` with ``new``."""
+        with self._state_lock:
+            self._retired.pop(new, None)
+            self._retired[old] = new
+
+    def stale_names(self, code: str) -> str:
+        """Return an error message if ``code`` brings back a renamed identifier.
+
+        An agent may submit code written from source it read before another agent
+        renamed a symbol; accepting it would silently undo that rename.
+        """
+        with self._state_lock:
+            retired = dict(self._retired)
+        found = []
+        for old, new in retired.items():
+            if re.search(r"\b" + r"\s+".join(map(re.escape, old.split())) + r"\b", code):
+                while new in retired:
+                    new = retired[new]
+                found.append(f"{old} -> {new}")
+        if not found:
+            return ""
+        return (
+            "Rejected: the new code uses names that were renamed across the code set: "
+            + ", ".join(found)
+            + ". Use the new names (read_function shows the current source)."
+        )
 
     def node_or_error(self, address: str):
         node = self.graph.resolve(address)

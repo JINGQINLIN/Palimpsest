@@ -8,7 +8,6 @@ not the Data Type Manager: struct layouts are re-inferred later by the LLM
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import shutil
@@ -20,6 +19,7 @@ from rich.console import Console
 from config import ghidra_settings, load_config
 from pipeline.addresses import normalize_address
 from pipeline.console import make_progress, print_item, print_step
+from pipeline.elf import read_only_segments
 
 
 @dataclass
@@ -76,14 +76,34 @@ def load_raw_package(raw_dir: Path) -> dict[str, FunctionContext]:
     return contexts
 
 
+_SELF_LOOP_RE = re.compile(r"([0-9a-f]+): BRANCH\(\(ram, 0x([0-9a-f]+), \d+\)\)")
+
+
+def _is_import_stub(ctx: FunctionContext) -> bool:
+    """``char *strcpy(...) { do {} while (true); }``: an unresolved PLT jump.
+
+    Keeping these would spend LLM calls on fake bodies, and would give CodeQL a
+    wrong definition of library functions. A real ``while (1);`` is one
+    instruction jumping to itself; here a later instruction jumps to the entry.
+    """
+    match = _SELF_LOOP_RE.fullmatch(ctx.pcode.strip())
+    if not match or ctx.ghidra_name.startswith("FUN_"):
+        return False
+    source, target = (int(value, 16) for value in match.groups())
+    return source != target == int(ctx.address, 16)
+
+
 def filter_runtime_contexts(contexts: dict[str, FunctionContext]) -> dict[str, FunctionContext]:
+    """Drop startup code and import stubs; the raw package on disk keeps them."""
     def is_runtime_stub(name: str) -> bool:
-        return name == "_start" or name.startswith(("_INIT", "_FINI", "_DT_INIT", "_DT_FINI"))
+        return name in ("_start", "_init", "_fini") or name.startswith(
+            ("_INIT", "_FINI", "_DT_INIT", "_DT_FINI")
+        )
 
     return {
         addr: ctx
         for addr, ctx in contexts.items()
-        if not is_runtime_stub(ctx.ghidra_name)
+        if not _is_import_stub(ctx) and not is_runtime_stub(ctx.ghidra_name)
     }
 
 
@@ -97,146 +117,99 @@ def load_ghidra_config(config=None) -> tuple[str, str]:
     return ghidra_settings(config if config is not None else load_config())
 
 
-# ---------------------------------------------------------------------------
-# Overlap-entry dedup
-# ---------------------------------------------------------------------------
-
-# Ghidra's function manager frequently creates TWO symbol-table entries for
-# one physical function when the prologue is recognized as a separate symbol:
-#   - prologue entry at the function start (reached by call sites)
-#   - body entry a few bytes later (12 bytes = 3 MIPS instructions on MIPS)
-# Palimpsest would otherwise decompile both and emit duplicate APIs that
-# differ only in naming (e.g. readfromclient vs read_from_client).
-#
-# We collapse these pairs right after the raw export:
-#   1. callsite primary — drop the side with 0 callers (the body entry).
-#   2. hash fallback — when both sides have 0 callers, drop one if their
-#      normalized code hashes match.
-
-_OVERLAP_GAP_THRESHOLD = 16
-
-
-def _code_fingerprint(code: str) -> str:
-    """Hash a function body so that structurally identical code collides.
-
-    Strips comments, normalizes FUN_xxxxxxxx / 0x... literals and whitespace
-    so that two entries of the same function (which may differ only in
-    auto-generated names) hash to the same value.
-    """
-    text = re.sub(r"/\*.*?\*/", "", code, flags=re.DOTALL)
-    text = re.sub(r"//.*", "", text)
-    text = re.sub(r"\bFUN_[0-9a-fA-F]+\b", "FUN_", text)
-    text = re.sub(r"\b0x[0-9a-fA-F]+\b", "0x", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return hashlib.md5(text.encode("utf-8")).hexdigest()
-
-
-def _compute_callers_count(contexts: dict[str, "FunctionContext"]) -> dict[str, int]:
-    """Count how many other functions reference each function by name.
-
-    Mirrors the call-graph extraction in pipeline.agent.graph: regex-scan
-    every function's code for `name(` occurrences, excluding self-calls.
-    """
-    name_to_addr: dict[str, str] = {}
-    for addr, ctx in contexts.items():
-        name = ctx.ghidra_name
-        if name:
-            name_to_addr.setdefault(name, addr)
-
-    callers_count: dict[str, int] = {name: 0 for name in name_to_addr}
-    names = [n for n in name_to_addr if n]
-    if not names:
-        return callers_count
-
-    callee_re = re.compile(r"\b(" + "|".join(re.escape(n) for n in names) + r")\s*\(")
-    for addr, ctx in contexts.items():
-        code = ctx.code
-        self_name = ctx.ghidra_name
-        called = set(callee_re.findall(code))
-        called.discard(self_name)
-        for name in called:
-            if name in callers_count:
-                callers_count[name] += 1
-    return callers_count
+_PCODE_ADDRESS_RE = re.compile(r"^([0-9a-f]+): ", re.MULTILINE)
 
 
 def dedup_overlap_entries(
-    contexts: dict[str, "FunctionContext"],
-    gap_threshold: int = _OVERLAP_GAP_THRESHOLD,
-) -> tuple[dict[str, "FunctionContext"], list[dict]]:
-    """Remove overlap-entry duplicates from a raw function set.
+    contexts: dict[str, FunctionContext],
+) -> tuple[dict[str, FunctionContext], list[dict]]:
+    """Drop extra entry points that Ghidra created inside another function.
 
-    Returns (filtered_contexts, report) where *report* is a list of dicts
-    describing every dropped entry, with keys:
-        kept, dropped, gap, kept_name, dropped_name,
-        kept_callers, dropped_callers, reason
+    An entry is redundant only if a kept function contains all its instructions
+    and no other function refers to it, so dropping it loses neither code nor a
+    call target. Returns (kept contexts, report of dropped entries).
     """
-    if not contexts:
-        return contexts, []
+    instructions = {
+        addr: set(_PCODE_ADDRESS_RE.findall(ctx.pcode)) for addr, ctx in contexts.items()
+    }
+    owners: dict[str, set[str]] = {}
+    references: dict[str, set[str]] = {}
+    for addr, ctx in contexts.items():
+        for instruction in instructions[addr]:
+            owners.setdefault(instruction, set()).add(addr)
+        for word in set(re.findall(r"\w+", ctx.code)):
+            references.setdefault(word, set()).add(addr)
 
-    def sort_key(a: str) -> int:
-        try:
-            return int(a, 16)
-        except ValueError:
-            return 0
-
-    addrs = sorted(contexts.keys(), key=sort_key)
-    callers_count = _compute_callers_count(contexts)
-
-    # Find address-adjacent pairs within gap_threshold bytes.
-    pairs: list[tuple[str, str, int]] = []
-    for i in range(len(addrs) - 1):
-        a, b = addrs[i], addrs[i + 1]
-        try:
-            gap = int(b, 16) - int(a, 16)
-        except ValueError:
-            continue
-        if 0 < gap <= gap_threshold:
-            pairs.append((a, b, gap))
-
-    drop_addrs: set[str] = set()
+    kept = dict(contexts)
     report: list[dict] = []
-
-    for a, b, gap in pairs:
-        if a in drop_addrs or b in drop_addrs:
-            continue  # chain effect: already removed by an earlier pair
-        a_name = contexts[a].ghidra_name
-        b_name = contexts[b].ghidra_name
-        a_cs = callers_count.get(a_name, 0)
-        b_cs = callers_count.get(b_name, 0)
-
-        drop: str | None = None
-        reason = ""
-        if a_cs > 0 and b_cs == 0:
-            drop = b
-            reason = f"callsite: a={a_cs} b={b_cs} → drop body entry b"
-        elif b_cs > 0 and a_cs == 0:
-            drop = a
-            reason = f"callsite: a={a_cs} b={b_cs} → drop body entry a"
-        elif a_cs == 0 and b_cs == 0:
-            # Both orphaned — only collapse if code is structurally identical.
-            if _code_fingerprint(contexts[a].code) == _code_fingerprint(contexts[b].code):
-                drop = b  # keep lower address (prologue entry)
-                reason = "hash fallback: both 0 callers, code hash matches → drop b"
-        # else: both have callers — not an overlap duplicate, skip.
-
-        if drop is not None:
-            kept = a if drop == b else b
-            drop_addrs.add(drop)
+    for addr in sorted(contexts, key=lambda a: (len(instructions[a]), a)):
+        name = contexts[addr].ghidra_name
+        if not instructions[addr] or references.get(name, set()) - {addr}:
+            continue
+        containers = set.intersection(*(owners[i] for i in instructions[addr]))
+        containers = (containers & kept.keys()) - {addr}
+        if containers:
+            container = min(containers)
+            del kept[addr]
             report.append({
-                "kept": kept,
-                "dropped": drop,
-                "gap": gap,
-                "kept_name": contexts[kept].ghidra_name,
-                "dropped_name": contexts[drop].ghidra_name,
-                "kept_callers": a_cs if drop == b else b_cs,
-                "dropped_callers": b_cs if drop == b else a_cs,
-                "reason": reason,
+                "dropped": addr,
+                "dropped_name": name,
+                "kept": container,
+                "kept_name": contexts[container].ghidra_name,
             })
+    return kept, report
 
-    filtered = {addr: ctx for addr, ctx in contexts.items() if addr not in drop_addrs}
-    return filtered, report
 
+_LABEL_ARGUMENT_RE = re.compile(
+    r"(?P<before>(?:\w\(|,)\s*)&DAT_(?P<address>[0-9a-f]{8,16})(?=\s*[,)])"
+)
+# One control character alone is more likely a number than text.
+_TEXT_RE = re.compile(rb"(?![\t\r\n]\0)([\x20-\x7e\t\r\n]+)\0")
+
+
+def restore_short_strings(code: str, read_only: list[tuple[int, bytes]]) -> str:
+    """Write ``f(&DAT_0000ba49)`` as ``f("0")`` when that address holds text.
+
+    Ghidra leaves strings too short for its string search as data labels. Only
+    read-only data is used: the initial content of a writable buffer is not its
+    value at run time.
+    """
+    def literal(match: re.Match[str]) -> str:
+        address = int(match["address"], 16)
+        for start, content in read_only:
+            if start <= address < start + len(content):
+                if text := _TEXT_RE.match(content, address - start):
+                    return match["before"] + json.dumps(text[1].decode("ascii"))
+        return match[0]
+
+    return _LABEL_ARGUMENT_RE.sub(literal, code)
+
+
+# An object, then any [index], .field or ->field, then ._<offset>_<size>_
+_PART_RE = re.compile(
+    r"(?P<object>\b[A-Za-z_]\w*(?:\[[^][]*\]|(?:\.|->)(?!_\d+_\d+_)\w+)*)"
+    r"\._(?P<offset>\d+)_(?P<size>[1248])_(?!\w)"
+)
+
+
+def rewrite_partial_accesses(code: str) -> str:
+    """Write ``x._2_4_``, Ghidra's "4 bytes of x at offset 2", as valid C."""
+    def access(match: re.Match[str]) -> str:
+        address = f"&{match['object']}"
+        if offset := int(match["offset"]):
+            address = f"((char *){address} + {offset})"
+        return f"(*(undefined{match['size']} *){address})"
+
+    while (rewritten := _PART_RE.sub(access, code)) != code:
+        code = rewritten
+    return code
+
+
+async def _address_shift(session, binary: str) -> int:
+    """Distance between the addresses in the ELF file and those Ghidra uses."""
+    metadata = await _call(session, "list_project_binary_metadata", binary_name=binary)
+    original = metadata.get("ELF Original Image Base")
+    return int(metadata["Minimum Address"], 16) - int(original, 16) if original else 0
 
 
 def _normalize_code(text: str) -> str:
@@ -311,8 +284,100 @@ async def _list_functions(session, binary: str) -> list[dict]:
     return functions
 
 
+async def _decompile(session, binary: str, address: str) -> dict:
+    # Ghidra expects unpadded hex addresses (e.g. 0xa14c, not 0x0000a14c).
+    return await _call(
+        session,
+        "decompile_function",
+        binary_name=binary,
+        name_or_address="0x" + (address.lstrip("0") or "0"),
+    )
+
+
+def callees_first(contexts: dict[str, FunctionContext]) -> list[str]:
+    """Order addresses so that functions come after the ones they mention."""
+    by_name = {ctx.ghidra_name: addr for addr, ctx in contexts.items()}
+    order: dict[str, None] = {}
+    entered: set[str] = set()
+    stack = [(addr, False) for addr in sorted(contexts, reverse=True)]
+    while stack:
+        addr, done = stack.pop()
+        if done:
+            order[addr] = None
+        elif addr not in entered:
+            entered.add(addr)
+            stack.append((addr, True))
+            words = set(re.findall(r"\w+", contexts[addr].code))
+            stack += [(by_name[word], False) for word in sorted(words & by_name.keys())]
+    return list(order)
+
+
+# vprintf and its relatives end in (..., format, va_list). Passing the address of
+# an own argument list means that the function itself takes "format, ...".
+_OWN_VA_LIST_RE = re.compile(
+    r"\bv\w*(?:printf|scanf|syslog)\s*\([^;]*?,\s*(?:\([^()]*\)\s*)?(\w+)\s*,\s*&\w+\s*\)"
+)
+
+
+def known_prototype(signature: str, code: str) -> str:
+    """The part of a decompiled signature that is safe to fix, or "".
+
+    "No parameters" and "no result" only mean that the decompiler saw none, and
+    fixing them would hide real ones from the callers.
+    """
+    signature = signature.strip().rstrip(";")
+    if not signature or re.search(r"\(\s*(?:void)?\s*\)$", signature):
+        return ""
+    if variadic := _OWN_VA_LIST_RE.search(code):
+        signature, found = re.subn(rf"\b{variadic[1]}\b.*\)$", f"{variadic[1]},...)", signature)
+        if not found:
+            return ""
+    return re.sub(r"^void(?=\s+\w+\s*\()", "undefined", signature)
+
+
+async def _fix_prototypes(session, binary: str, functions: list[dict], console: Console) -> None:
+    """Tell Ghidra the parameters of the program's own functions.
+
+    Ghidra guesses the arguments of a call to a function without a prototype
+    and often leaves them out. Import stubs have no body to learn from; their
+    calls keep the arguments Ghidra finds at the call site.
+    """
+    contexts = {}
+    for func in functions:
+        data = await _decompile(session, binary, func["address"])
+        contexts[func["address"]] = FunctionContext(
+            func["address"], func["name"], data.get("code") or "", data.get("pcode") or ""
+        )
+    contexts = {addr: ctx for addr, ctx in contexts.items() if not _is_import_stub(ctx)}
+
+    fixed, refused = 0, 0
+    for addr in callees_first(contexts):
+        # Decompiled again, because the prototypes of its callees are known now.
+        data = await _decompile(session, binary, addr)
+        prototype = known_prototype(data.get("signature") or "", data.get("code") or "")
+        if not prototype:
+            continue
+        try:
+            await _call(
+                session,
+                "set_function_prototype",
+                binary_name=binary,
+                function_name_or_address="0x" + (addr.lstrip("0") or "0"),
+                prototype=prototype,
+            )
+            fixed += 1
+        except RuntimeError:
+            refused += 1
+    print_item(console, "prototypes", f"{fixed} set, {refused} not accepted by Ghidra")
+
+
 async def _decompile_all(
-    session, binary: str, functions: list[dict], output_dir: Path, console: Console
+    session,
+    binary: str,
+    functions: list[dict],
+    read_only: list[tuple[int, bytes]],
+    output_dir: Path,
+    console: Console,
 ) -> tuple[int, list[tuple[str, str]]]:
     """Decompile every function and write it as <addr>.json.
 
@@ -328,15 +393,9 @@ async def _decompile_all(
             addr = func["address"]
             progress.update(task, description=f"0x{addr}  {func['name']}")
             try:
-                # Ghidra expects unpadded hex addresses (e.g. 0xa14c, not 0x0000a14c).
-                ghidra_addr = "0x" + (addr.lstrip("0") or "0")
-                data = await _call(
-                    session,
-                    "decompile_function",
-                    binary_name=binary,
-                    name_or_address=ghidra_addr,
-                )
+                data = await _decompile(session, binary, addr)
                 code = _normalize_code(data.get("code") or "")
+                code = rewrite_partial_accesses(restore_short_strings(code, read_only))
                 if code:
                     pcode = str(data.get("pcode") or "")
                     ctx = FunctionContext(address=addr, ghidra_name=func["name"], code=code, pcode=pcode)
@@ -350,9 +409,26 @@ async def _decompile_all(
     return ok, failed
 
 
+def remove_old_project(project_dir: Path) -> None:
+    """Delete the previous Ghidra project; projects are rebuilt, never reused."""
+    if not project_dir.exists():
+        return
+    try:
+        # Ghidra holds this file open, so an open project fails here intact.
+        for lock in project_dir.rglob("*.lock~"):
+            lock.unlink()
+        shutil.rmtree(project_dir)
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot delete the old Ghidra project {project_dir}; "
+            f"close it in Ghidra and run again ({exc})"
+        ) from exc
+
+
 async def fetch(
     binary_path: Path,
     output_dir: Path,
+    project_dir: Path,
     ghidra_dir: str,
     mcp_exe: str,
     console: Console,
@@ -363,18 +439,16 @@ async def fetch(
     print_step(console, "Ghidra fetch")
     print_item(console, "binary", binary_path)
     print_item(console, "output", output_dir)
-
-    # pyghidra-mcp caches Ghidra projects in ./pyghidra_mcp_projects.
-    # If a stale project from a previous run exists, list_project_binaries
-    # may return the wrong binary.  Nuke it before each fetch so concurrent
-    # runs don't step on each other.
-    _PROJECT_DIR = Path("pyghidra_mcp_projects")
-    if _PROJECT_DIR.exists():
-        shutil.rmtree(_PROJECT_DIR, ignore_errors=True)
+    print_item(console, "project", project_dir)
 
     params = StdioServerParameters(
         command=mcp_exe,
-        args=["--wait-for-analysis", str(binary_path)],
+        args=[
+            "--wait-for-analysis",
+            "--project-path", str(project_dir),
+            "--project-name", binary_path.name,
+            str(binary_path),
+        ],
         env={"GHIDRA_INSTALL_DIR": ghidra_dir},
     )
 
@@ -393,10 +467,13 @@ async def fetch(
             functions = await _list_functions(session, binary)
             print_item(console, "functions", len(functions))
 
-            ok, failed = await _decompile_all(session, binary, functions, output_dir, console)
+            await _fix_prototypes(session, binary, functions, console)
 
-    # Collapse overlap-entry duplicates (prologue + body entries for the
-    # same physical function) before downstream stages see them.
+            read_only = read_only_segments(binary_path, await _address_shift(session, binary))
+            ok, failed = await _decompile_all(
+                session, binary, functions, read_only, output_dir, console
+            )
+
     contexts = load_raw_package(output_dir)
     filtered, dedup_report = dedup_overlap_entries(contexts)
     for entry in dedup_report:
@@ -410,7 +487,7 @@ async def fetch(
         json.dumps(dedup_report, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    print_item(console, "dedup", f"{len(dedup_report)} overlap duplicates removed")
+    print_item(console, "dedup", f"{len(dedup_report)} redundant entries removed")
 
     print_step(console, "[green]Ghidra fetch done[/green]")
     print_item(console, "functions", f"{ok} ok, {len(failed)} failed")

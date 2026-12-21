@@ -74,7 +74,7 @@ def build_specialist_tool_set(session: ReviewSession, agent_name: str) -> list:
 
     specialist = {
         "Naming-Agent":   build_naming_tools,
-        "Types-Agent":    build_types_tools,
+        "Types-Agent":    lambda s: build_types_tools(s, codeql_dir),
         "Dispatch-Agent": build_dispatch_tools,
         "Syntax-Agent":   lambda s: build_syntax_tools(s, codeql_dir),
     }
