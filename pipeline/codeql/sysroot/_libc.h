@@ -119,6 +119,41 @@ typedef uint32_t u_int32_t;
 typedef uint64_t u_int64_t;
 
 /* stdio */
+/* struct _IO_FILE is completed with glibc's internal layout so that Ghidra's
+   decompiled inline getc/putc/feof macro expansions (stream->_IO_read_ptr,
+   stream->_lock, ...) parse instead of making the parser drop the whole
+   statement (and any taint source/sink inside it). The field *names* come from
+   Ghidra's glibc type archive; the firmware's real libc layout differs, so the
+   buffer-pointer arithmetic is not byte-exact, but taint flow through the
+   stream pointer and the stdio library calls is preserved. */
+struct _IO_marker;
+struct _IO_codecvt;
+struct _IO_wide_data;
+typedef void _IO_lock_t;
+struct _IO_FILE {
+    int _flags;
+    char *_IO_read_ptr, *_IO_read_end, *_IO_read_base;
+    char *_IO_write_base, *_IO_write_ptr, *_IO_write_end;
+    char *_IO_buf_base, *_IO_buf_end;
+    char *_IO_save_base, *_IO_backup_base, *_IO_save_end;
+    struct _IO_marker *_markers;
+    struct _IO_FILE *_chain;
+    int _fileno;
+    int _flags2;
+    long _old_offset;
+    unsigned short _cur_column;
+    signed char _vtable_offset;
+    char _shortbuf[1];
+    _IO_lock_t *_lock;
+    long long _offset;
+    struct _IO_codecvt *_codecvt;
+    struct _IO_wide_data *_wide_data;
+    struct _IO_FILE *_freeres_list;
+    void *_freeres_buf;
+    unsigned long __pad5;
+    int _mode;
+    char _unused2[20];
+};
 typedef struct _IO_FILE FILE;
 typedef struct { long long pos; } fpos_t;
 extern FILE *stdin, *stdout, *stderr;
