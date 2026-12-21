@@ -79,6 +79,19 @@ typedef unsigned int undefined4;
 typedef unsigned long long undefined8;
 typedef int code();  /* callable, so (*(code *)p)(...) parses */
 
+/* Odd-width integer pseudo-types Ghidra emits for 3/5/6/7-byte values, which
+   have no native C type. Mapped to the nearest wider standard integer so they
+   parse in arithmetic/shift context; the exact width does not affect CodeQL
+   extraction or taint propagation. */
+typedef unsigned int undefined3;
+typedef unsigned long long undefined5;
+typedef unsigned long long undefined6;
+typedef unsigned long long undefined7;
+typedef int int3;
+typedef unsigned int uint3;
+typedef long long int5, int6, int7;
+typedef unsigned long long uint5, uint6, uint7;
+
 typedef unsigned int uint;
 typedef unsigned short ushort;
 typedef unsigned long ulong;
